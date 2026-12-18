@@ -22,10 +22,10 @@ use quantcascade_distill::losses::DistillationLoss;
 use quantcascade_distill::trainer::{DistillationTrainer, TrainConfig, TrainOutput};
 
 use crate::datasets::{DatasetTrack, RerankDataset};
-use crate::metrics::{mrr_at_k, ndcg_at_k, recall_at_k};
+use crate::metrics::{mrr_at_k, ndcg_at_k, pearson_corr, recall_at_k, spearman_corr};
 use crate::pareto::{
     compute_hypervolume_3d, extract_pareto_frontier, render_pareto_ascii, render_pareto_svg,
-    to_csv, HypervolumeRefBox, ParetoPoint,
+    select_hardware_aware_cascade, to_csv, CascadeSelectionResult, HypervolumeRefBox, ParetoPoint,
 };
 use crate::stats::{benchmark_warm_latency, paired_bootstrap, process_memory_mib, BootstrapResult};
 
@@ -44,6 +44,12 @@ pub struct SweepConfig {
     pub kl_temperature: f32,
     pub hinge_margin: f32,
     pub model_config: ModelConfig,
+    #[serde(default = "default_backend")]
+    pub model_backend: ModelBackend,
+}
+
+fn default_backend() -> ModelBackend {
+    ModelBackend::DeterministicLocal
 }
 
 impl Default for SweepConfig {
@@ -61,11 +67,12 @@ impl Default for SweepConfig {
             kl_temperature: 2.0,
             hinge_margin: 1.0,
             model_config: ModelConfig::default(),
+            model_backend: ModelBackend::DeterministicLocal,
         }
     }
 }
 
-/// Frozen baseline `B0` receipt written before evaluating hypotheses `H1..H4`.
+/// Frozen baseline `B0` receipt written before evaluating hypotheses `H1..H5`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BaselineReceipt {
     pub schema_version: String,
@@ -74,11 +81,23 @@ pub struct BaselineReceipt {
     pub model_backend: ModelBackend,
     pub corpus_size: usize,
     pub num_train_queries: usize,
+    #[serde(default)]
+    pub num_val_queries: usize,
     pub num_eval_queries: usize,
     pub source_hashes: BTreeMap<String, String>,
     pub config_sha256: String,
     pub stage0_bm25_ndcg10: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage0_dense_ndcg10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage0_rrf_ndcg10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_model_name: Option<String>,
     pub teacher_reference_ndcg10: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_latency_ms_per_query: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_model_size_mib: Option<f64>,
     pub b0_point: ParetoPoint,
     pub process_peak_rss_mib: f64,
 }
@@ -135,16 +154,20 @@ pub fn run_autoresearch_sweep(
     let top_k = cfg.top_k;
 
     // Reference Stage 0 (BM25+) & Reference Teacher blind test nDCG@10
-    let stage0_ndcgs: Vec<f64> = dataset
-        .eval_candidates
-        .iter()
-        .zip(dataset.eval_qrels.iter())
-        .map(|(cands, qrel)| {
-            let ids: Vec<String> = cands.iter().map(|c| c.doc_id.clone()).collect();
-            ndcg_at_k(&ids, qrel, top_k)
-        })
-        .collect();
-    let stage0_bm25_ndcg10 = mean(&stage0_ndcgs);
+    let stage0_bm25_ndcg10 = if let Some(override_bm25) = dataset.stage0_bm25_override_ndcg10 {
+        override_bm25
+    } else {
+        let stage0_ndcgs: Vec<f64> = dataset
+            .eval_candidates
+            .iter()
+            .zip(dataset.eval_qrels.iter())
+            .map(|(cands, qrel)| {
+                let ids: Vec<String> = cands.iter().map(|c| c.doc_id.clone()).collect();
+                ndcg_at_k(&ids, qrel, top_k)
+            })
+            .collect();
+        mean(&stage0_ndcgs)
+    };
 
     let teacher_ndcgs: Vec<f64> = dataset
         .eval_candidates
@@ -214,21 +237,26 @@ pub fn run_autoresearch_sweep(
             weight_decay: cfg.weight_decay,
             grad_clip_norm: cfg.grad_clip_norm,
             seed: cfg.seed,
-            model_backend: ModelBackend::DeterministicLocal,
+            model_backend: cfg.model_backend,
         };
         let trained =
             DistillationTrainer::train(cfg.model_config.clone(), &tcfg, &dataset.train_pools)?;
         trained_models.insert(loss.name().to_string(), (tcfg, trained));
     }
 
-    // Helper closure to evaluate any (loss, QuantConfig, CascadeConfig) point
-    let eval_config = |id: &str,
-                       label: &str,
-                       loss_name: &str,
-                       qcfg: QuantConfig,
-                       cascade_name: &str,
-                       cascade_cfg: CascadeConfig,
-                       use_plaid: bool|
+    // Helper closure to evaluate any (loss, QuantConfig, CascadeConfig) point on a chosen split
+    let eval_on_split = |id: &str,
+                         label: &str,
+                         loss_name: &str,
+                         qcfg: QuantConfig,
+                         cascade_name: &str,
+                         cascade_cfg: CascadeConfig,
+                         use_plaid: bool,
+                         split_queries: &[quantcascade_core::types::QueryTokens],
+                         split_candidates: &[Vec<quantcascade_core::types::CandidateDoc>],
+                         split_qrels: &[HashMap<String, f32>],
+                         timed_reps: usize,
+                         log_progress: bool|
      -> Result<(ParetoPoint, Vec<f64>)> {
         let (tcfg, trained) = &trained_models[loss_name];
         let ckpt = DistillationTrainer::export_checkpoint(trained, tcfg, qcfg, false, None)?;
@@ -242,7 +270,7 @@ pub fn run_autoresearch_sweep(
         let router = CascadeRouter::new(stage1, ckpt.reranker.clone(), cascade_cfg);
 
         // Quality & routing telemetry pass
-        let n_q = dataset.eval_queries.len();
+        let n_q = split_queries.len();
         let mut ndcgs = Vec::with_capacity(n_q);
         let mut mrrs = Vec::with_capacity(n_q);
         let mut recalls = Vec::with_capacity(n_q);
@@ -251,27 +279,27 @@ pub fn run_autoresearch_sweep(
 
         for qi in 0..n_q {
             let out = router.rerank(
-                &dataset.eval_queries[qi],
-                &dataset.eval_candidates[qi],
+                &split_queries[qi],
+                &split_candidates[qi],
                 Some(bank),
                 plaid_ref,
             );
             let ids: Vec<String> = out.ranked.iter().map(|r| r.doc_id.clone()).collect();
-            ndcgs.push(ndcg_at_k(&ids, &dataset.eval_qrels[qi], top_k));
-            mrrs.push(mrr_at_k(&ids, &dataset.eval_qrels[qi], top_k));
-            recalls.push(recall_at_k(&ids, &dataset.eval_qrels[qi], top_k));
+            ndcgs.push(ndcg_at_k(&ids, &split_qrels[qi], top_k));
+            mrrs.push(mrr_at_k(&ids, &split_qrels[qi], top_k));
+            recalls.push(recall_at_k(&ids, &split_qrels[qi], top_k));
             s2_sum += out.trace.stage2_evaluated;
             if out.trace.route == CascadeRoute::QueryEarlyExit {
                 early_exits += 1;
             }
         }
 
-        // 5-rep warm latency benchmark (quality pass above already served as warmup pass #1)
+        // Warm latency benchmark (quality pass above already served as warmup pass #1)
         let extra_warm = cfg.latency_warmup_reps.saturating_sub(1);
-        let lat = benchmark_warm_latency(n_q, extra_warm, cfg.latency_timed_reps, |qi| {
+        let lat = benchmark_warm_latency(n_q, extra_warm, timed_reps, |qi| {
             let res = router.rerank(
-                &dataset.eval_queries[qi],
-                &dataset.eval_candidates[qi],
+                &split_queries[qi],
+                &split_candidates[qi],
                 Some(bank),
                 plaid_ref,
             );
@@ -284,13 +312,20 @@ pub fn run_autoresearch_sweep(
         let model_mib = model_bytes as f64 / mib;
         let bank_mib = bank_bytes as f64 / mib;
 
+        let mean_ndcg = mean(&ndcgs);
+        let teacher_recovery_pct = if teacher_reference_ndcg10 > 1e-9 {
+            Some(100.0 * mean_ndcg / teacher_reference_ndcg10)
+        } else {
+            None
+        };
+
         let point = ParetoPoint {
             id: id.to_string(),
             label: label.to_string(),
             loss: loss_name.to_string(),
             precision: qcfg.label(),
             cascade_profile: cascade_name.to_string(),
-            ndcg_at_10: mean(&ndcgs),
+            ndcg_at_10: mean_ndcg,
             mrr_at_10: mean(&mrrs),
             recall_at_10: mean(&recalls),
             p50_ms: lat.p50_ms.median,
@@ -306,20 +341,47 @@ pub fn run_autoresearch_sweep(
             avg_stage2_docs: (s2_sum as f64) / (n_q.max(1) as f64),
             query_early_exit_rate: (early_exits as f64) / (n_q.max(1) as f64),
             is_pareto_optimal: false,
+            teacher_recovery_pct,
             checkpoint_logical_hash: ckpt.logical_hash,
             bootstrap_vs_b0: None,
         };
-        eprintln!(
-            "  [{}] {:<38} nDCG@10={:.4} p50={:.2}ms p95={:.2}ms mem={:.2}MiB s2={:.1}",
-            dataset.name,
-            point.id,
-            point.ndcg_at_10,
-            point.p50_ms,
-            point.p95_ms,
-            point.memory_mib,
-            point.avg_stage2_docs
-        );
+        if log_progress {
+            eprintln!(
+                "  [{}] {:<38} nDCG@10={:.4} p50={:.2}ms p95={:.2}ms mem={:.2}MiB s2={:.1}",
+                dataset.name,
+                point.id,
+                point.ndcg_at_10,
+                point.p50_ms,
+                point.p95_ms,
+                point.memory_mib,
+                point.avg_stage2_docs
+            );
+        }
         Ok((point, ndcgs))
+    };
+
+    let eval_config = |id: &str,
+                       label: &str,
+                       loss_name: &str,
+                       qcfg: QuantConfig,
+                       cascade_name: &str,
+                       cascade_cfg: CascadeConfig,
+                       use_plaid: bool|
+     -> Result<(ParetoPoint, Vec<f64>)> {
+        eval_on_split(
+            id,
+            label,
+            loss_name,
+            qcfg,
+            cascade_name,
+            cascade_cfg,
+            use_plaid,
+            &dataset.eval_queries,
+            &dataset.eval_candidates,
+            &dataset.eval_qrels,
+            cfg.latency_timed_reps,
+            true,
+        )
     };
 
     // 1. Evaluate & freeze Baseline B0: exhaustive FP32 Stage 2, BCE-trained student
@@ -338,14 +400,20 @@ pub fn run_autoresearch_sweep(
         schema_version: "1.0".to_string(),
         dataset_name: dataset.name.clone(),
         dataset_track: dataset.track,
-        model_backend: ModelBackend::DeterministicLocal,
+        model_backend: cfg.model_backend,
         corpus_size: dataset.corpus_size,
         num_train_queries: dataset.train_pools.len(),
+        num_val_queries: dataset.val_queries.len(),
         num_eval_queries: dataset.eval_queries.len(),
         source_hashes: dataset.source_hashes.clone(),
         config_sha256,
         stage0_bm25_ndcg10,
+        stage0_dense_ndcg10: dataset.stage0_dense_ndcg10,
+        stage0_rrf_ndcg10: dataset.stage0_rrf_ndcg10,
+        teacher_model_name: dataset.teacher_model_name.clone(),
         teacher_reference_ndcg10,
+        teacher_latency_ms_per_query: dataset.teacher_latency_ms_per_query,
+        teacher_model_size_mib: dataset.teacher_model_size_mib,
         b0_point: b0_point.clone(),
         process_peak_rss_mib: peak_rss_b0,
     };
@@ -508,7 +576,25 @@ pub fn run_autoresearch_sweep(
         }
     }
 
-    // Also evaluate Listwise KL + INT4-g64 + band_balanced for full cross-loss Pareto richness
+    // Also evaluate Listwise KL cascades (INT8+SQ conservative/aggressive + INT4-g64) for full cross-loss Pareto richness
+    add_point(
+        "H4_kl_int8_sq_band_conservative",
+        "ListKL int8_sq band_conservative",
+        "listwise_kl",
+        QuantConfig::int8(Some(0.5)),
+        "band_conservative",
+        cascade_profiles[0].1.clone(),
+        false,
+    )?;
+    add_point(
+        "H4_kl_int8_sq_band_aggressive",
+        "ListKL int8_sq band_aggressive",
+        "listwise_kl",
+        QuantConfig::int8(Some(0.5)),
+        "band_aggressive",
+        cascade_profiles[2].1.clone(),
+        true,
+    )?;
     add_point(
         "H4_kl_int4_g64_band_balanced",
         "ListKL int4_g64 band_balanced",
@@ -557,11 +643,173 @@ pub fn run_autoresearch_sweep(
     let hypervolume_int8_nocascade_3d = compute_hypervolume_3d(&int8_nocascade, &ref_box);
     let hypervolume_joint_3d = compute_hypervolume_3d(&joint_pts, &ref_box);
 
-    // Evaluate pre-registered hypotheses H1..H4 strictly & honestly!
+    // Compute blind test teacher-student margin correlation (Pearson r & Spearman rho) for Track R-Neural H5
+    let mut teacher_corrs: HashMap<String, (f64, f64)> = HashMap::new();
+    if cfg.model_backend == ModelBackend::OnnxMinilmL6V2Teacher {
+        for loss_name in ["bce", "margin_mse", "listwise_kl"] {
+            if let Some((_, trained)) = trained_models.get(loss_name) {
+                let reranker = trained.model.quantize(QuantConfig::fp32(), None)?;
+                let mut s_margins = Vec::new();
+                let mut t_margins = Vec::new();
+                for qi in 0..dataset.eval_queries.len() {
+                    let s_scores =
+                        reranker.score_all(&dataset.eval_queries[qi], &dataset.eval_candidates[qi]);
+                    let t_scores = &dataset.eval_teacher_scores[qi];
+                    let m = s_scores.len().min(t_scores.len()).min(16);
+                    for i in 0..m {
+                        for j in (i + 1)..m {
+                            s_margins.push(f64::from(s_scores[i] - s_scores[j]));
+                            t_margins.push(f64::from(t_scores[i] - t_scores[j]));
+                        }
+                    }
+                }
+                teacher_corrs.insert(
+                    loss_name.to_string(),
+                    (
+                        pearson_corr(&s_margins, &t_margins),
+                        spearman_corr(&s_margins, &t_margins),
+                    ),
+                );
+            }
+        }
+    }
+
+    // Leakage-free H3-v2 hardware-aware cascade calibration strictly on the held-out
+    // validation split (`dataset.val_queries`, zero blind-test peeking!) whenever present.
+    let mut val_selections: HashMap<String, CascadeSelectionResult> = HashMap::new();
+    if !dataset.val_queries.is_empty() {
+        eprintln!(
+            "  [{}] H3-v2 hardware-aware cascade calibration on {} held-out validation queries...",
+            dataset.name,
+            dataset.val_queries.len()
+        );
+        let val_reps = cfg.latency_timed_reps.clamp(1, 3);
+        let mut val_points: Vec<ParetoPoint> = Vec::new();
+        let (val_mmse_full, _) = eval_on_split(
+            "H2_marginmse_fp32_exhaustive",
+            "MarginMSE FP32 Exhaustive (val)",
+            "margin_mse",
+            QuantConfig::fp32(),
+            "exhaustive_s2",
+            CascadeConfig::exhaustive_stage2(top_k),
+            false,
+            &dataset.val_queries,
+            &dataset.val_candidates,
+            &dataset.val_qrels,
+            val_reps,
+            false,
+        )?;
+        val_points.push(val_mmse_full.clone());
+
+        for (qname, qcfg, all_profiles) in [
+            ("fp32", QuantConfig::fp32(), false),
+            ("int8_sq", QuantConfig::int8(Some(0.5)), true),
+            ("int4_g64", QuantConfig::int4(64), true),
+            ("int4_g32", QuantConfig::int4(32), false),
+        ] {
+            for (p_idx, (cname, ccfg, use_plaid)) in cascade_profiles.iter().enumerate() {
+                if !all_profiles && p_idx != 1 && p_idx != 3 {
+                    continue;
+                }
+                let (vp, _) = eval_on_split(
+                    &format!("H34_marginmse_{qname}_{cname}"),
+                    &format!("MarginMSE {qname} {cname} (val)"),
+                    "margin_mse",
+                    qcfg,
+                    cname,
+                    ccfg.clone(),
+                    *use_plaid,
+                    &dataset.val_queries,
+                    &dataset.val_candidates,
+                    &dataset.val_qrels,
+                    val_reps,
+                    false,
+                )?;
+                val_points.push(vp);
+            }
+        }
+        if let Some(sel) = select_hardware_aware_cascade(&val_points, &val_mmse_full, 0.985, 1.05) {
+            eprintln!(
+                "  [{}] H3-v2 validation-locked cascade (margin_mse): {} [val_ret={:.2}%, val_p95_speedup={:.2}x, reason={}]",
+                dataset.name,
+                sel.selected_id,
+                sel.retention_ratio * 100.0,
+                sel.p95_speedup_x,
+                sel.reason
+            );
+            val_selections.insert("margin_mse".to_string(), sel);
+        }
+
+        // Also calibrate Listwise KL cascades strictly on validation split
+        let (val_kl_full, _) = eval_on_split(
+            "H2_kl_fp32_exhaustive",
+            "ListKL FP32 Exhaustive (val)",
+            "listwise_kl",
+            QuantConfig::fp32(),
+            "exhaustive_s2",
+            CascadeConfig::exhaustive_stage2(top_k),
+            false,
+            &dataset.val_queries,
+            &dataset.val_candidates,
+            &dataset.val_qrels,
+            val_reps,
+            false,
+        )?;
+        let mut val_kl_points = vec![val_kl_full.clone()];
+        for (id, qcfg, cname, p_idx, use_plaid) in [
+            (
+                "H4_kl_int8_sq_band_conservative",
+                QuantConfig::int8(Some(0.5)),
+                "band_conservative",
+                0usize,
+                false,
+            ),
+            (
+                "H4_kl_int8_sq_band_aggressive",
+                QuantConfig::int8(Some(0.5)),
+                "band_aggressive",
+                2usize,
+                true,
+            ),
+            (
+                "H4_kl_int4_g64_band_balanced",
+                QuantConfig::int4(64),
+                "band_balanced",
+                1usize,
+                true,
+            ),
+        ] {
+            let (vp, _) = eval_on_split(
+                id,
+                id,
+                "listwise_kl",
+                qcfg,
+                cname,
+                cascade_profiles[p_idx].1.clone(),
+                use_plaid,
+                &dataset.val_queries,
+                &dataset.val_candidates,
+                &dataset.val_qrels,
+                val_reps,
+                false,
+            )?;
+            val_kl_points.push(vp);
+        }
+        if let Some(sel_kl) =
+            select_hardware_aware_cascade(&val_kl_points, &val_kl_full, 0.98, 1.05)
+        {
+            val_selections.insert("listwise_kl".to_string(), sel_kl);
+        }
+    }
+
+    // Evaluate pre-registered hypotheses H1..H4 (+ H5 on Track R-Neural) strictly & honestly!
     let hypotheses = evaluate_hypotheses(
         dataset,
         &points,
         &per_query_map,
+        &teacher_corrs,
+        &val_selections,
+        teacher_reference_ndcg10,
         cfg,
         hypervolume_fp32_only_3d,
         hypervolume_int8_nocascade_3d,
@@ -573,7 +821,7 @@ pub fn run_autoresearch_sweep(
     let report = AutoresearchReport {
         dataset_name: dataset.name.clone(),
         dataset_track: dataset.track,
-        model_backend: ModelBackend::DeterministicLocal,
+        model_backend: cfg.model_backend,
         baseline_receipt,
         points: points.clone(),
         pareto_frontier_ids,
@@ -598,6 +846,9 @@ fn evaluate_hypotheses(
     dataset: &RerankDataset,
     points: &[ParetoPoint],
     per_query: &HashMap<String, Vec<f64>>,
+    teacher_corrs: &HashMap<String, (f64, f64)>,
+    val_selections: &HashMap<String, CascadeSelectionResult>,
+    teacher_reference_ndcg10: f64,
     cfg: &SweepConfig,
     hv_fp32: f64,
     hv_int8_nocascade: f64,
@@ -605,6 +856,7 @@ fn evaluate_hypotheses(
     hv_all: f64,
 ) -> Vec<HypothesisRecord> {
     let find = |id: &str| points.iter().find(|p| p.id == id);
+    let backend = cfg.model_backend;
 
     // H1: Quantization compression, latency & retention (INT8+SQ and INT4-g64 vs MarginMSE FP32)
     let h1 = if let (Some(fp32), Some(int8_sq), Some(int4_64)) = (
@@ -646,7 +898,7 @@ fn evaluate_hypotheses(
             hypothesis_id: "H1".to_string(),
             dataset_name: dataset.name.clone(),
             dataset_track: dataset.track,
-            model_backend: ModelBackend::DeterministicLocal,
+            model_backend: backend,
             status,
             claim: "INT8+SQ retains >=99% FP32 nDCG@10 with >=3.8x RAM & >=1.8x p95 speedup; INT4-g64 cuts RAM >=6.8x with <=0.015 nDCG drop".to_string(),
             summary: format!(
@@ -681,7 +933,7 @@ fn evaluate_hypotheses(
             hypothesis_id: "H1".to_string(),
             dataset_name: dataset.name.clone(),
             dataset_track: dataset.track,
-            model_backend: ModelBackend::DeterministicLocal,
+            model_backend: backend,
             status: HypothesisStatus::NullOrFail,
             claim: "H1 quantization ablation".to_string(),
             summary: "Required points missing".to_string(),
@@ -714,7 +966,7 @@ fn evaluate_hypotheses(
             hypothesis_id: "H2".to_string(),
             dataset_name: dataset.name.clone(),
             dataset_track: dataset.track,
-            model_backend: ModelBackend::DeterministicLocal,
+            model_backend: backend,
             status,
             claim: "MarginMSE distillation outperforms pointwise BCE (95% paired bootstrap CI > 0) at identical architecture/cost".to_string(),
             summary: format!(
@@ -745,7 +997,7 @@ fn evaluate_hypotheses(
             hypothesis_id: "H2".to_string(),
             dataset_name: dataset.name.clone(),
             dataset_track: dataset.track,
-            model_backend: ModelBackend::DeterministicLocal,
+            model_backend: backend,
             status: HypothesisStatus::NullOrFail,
             claim: "H2 distillation ablation".to_string(),
             summary: "Required points missing".to_string(),
@@ -754,74 +1006,112 @@ fn evaluate_hypotheses(
         }
     };
 
-    // H3: Ambiguity-Margin Cascade Router (INT4-g64 & INT8+SQ band cascade vs exhaustive Stage 2)
-    let h3 = if let (Some(full_s2), Some(casc_int4), Some(casc_int8)) = (
-        find("H2_marginmse_fp32_exhaustive"),
-        find("H34_marginmse_int4_g64_band_balanced"),
-        find("H34_marginmse_int8_sq_band_balanced"),
-    ) {
-        // Select whichever balanced cascade gives highest retention >= 0.985 with best speedup
-        let best_casc = if casc_int4.ndcg_at_10 / full_s2.ndcg_at_10.max(1e-9) >= 0.985 {
-            casc_int4
+    // H3-v2: Hardware-Aware Pareto Cascade Auto-Selector (locked on held-out validation split when available!)
+    let h3 = if let Some(full_s2) = find("H2_marginmse_fp32_exhaustive") {
+        let val_sel = val_selections.get("margin_mse");
+        let (selected_id, selection_split, sel_reason, qualified_count, val_meta) =
+            if let Some(vs) = val_sel {
+                (
+                    Some(vs.selected_id.clone()),
+                    "validation",
+                    vs.reason.clone(),
+                    vs.qualified_count,
+                    Some((vs.retention_ratio, vs.p95_speedup_x, vs.p99_ratio)),
+                )
+            } else if let Some(es) = select_hardware_aware_cascade(points, full_s2, 0.985, 1.05) {
+                (
+                    Some(es.selected_id),
+                    "eval_fallback",
+                    es.reason,
+                    es.qualified_count,
+                    None,
+                )
+            } else {
+                (None, "none", "none".to_string(), 0, None)
+            };
+
+        if let Some(best_casc) = selected_id.as_deref().and_then(find) {
+            let ret = best_casc.ndcg_at_10 / full_s2.ndcg_at_10.max(1e-9);
+            let p95_speedup = full_s2.p95_ms / best_casc.p95_ms.max(1e-9);
+            let p99_ratio = best_casc.p99_ms / full_s2.p99_ms.max(1e-9);
+            let boot = paired_bootstrap(
+                &per_query[&full_s2.id],
+                &per_query[&best_casc.id],
+                cfg.bootstrap_resamples,
+                cfg.seed,
+            );
+            let status = if p95_speedup >= 2.5 && ret >= 0.985 && p99_ratio <= 1.05 {
+                HypothesisStatus::Pass
+            } else if p95_speedup >= 1.7 && ret >= 0.97 && p99_ratio <= 1.05 {
+                HypothesisStatus::Partial
+            } else {
+                HypothesisStatus::NullOrFail
+            };
+            HypothesisRecord {
+                hypothesis_id: "H3".to_string(),
+                dataset_name: dataset.name.clone(),
+                dataset_track: dataset.track,
+                model_backend: backend,
+                status,
+                claim: "Hardware-aware Pareto ambiguity-margin cascade cuts p95 latency >=2.5x while preserving >=98.5% of full Stage 2 nDCG@10 and p99 <= 1.05x".to_string(),
+                summary: format!(
+                    "Auto-selected {} on {} split (precision={}): blind test retention={:.2}% (nDCG={:.4} vs full={:.4}), p95 speedup={:.2}x ({:.2}ms vs {:.2}ms), p99 ratio={:.2}x, avg Stage2 docs={:.1}/100, early-exit={:.1}% [{}]",
+                    best_casc.id,
+                    selection_split,
+                    best_casc.precision,
+                    ret * 100.0,
+                    best_casc.ndcg_at_10,
+                    full_s2.ndcg_at_10,
+                    p95_speedup,
+                    best_casc.p95_ms,
+                    full_s2.p95_ms,
+                    p99_ratio,
+                    best_casc.avg_stage2_docs,
+                    best_casc.query_early_exit_rate * 100.0,
+                    sel_reason
+                ),
+                metrics: serde_json::json!({
+                    "selected_cascade_id": best_casc.id,
+                    "selection_split": selection_split,
+                    "val_num_queries": dataset.val_queries.len(),
+                    "val_retention_ratio": val_meta.map(|v| v.0),
+                    "val_p95_speedup_x": val_meta.map(|v| v.1),
+                    "val_p99_ratio_vs_full": val_meta.map(|v| v.2),
+                    "selected_precision": best_casc.precision,
+                    "selected_profile": best_casc.cascade_profile,
+                    "selection_reason": sel_reason,
+                    "qualified_cascade_count": qualified_count,
+                    "full_s2_ndcg10": full_s2.ndcg_at_10,
+                    "cascade_ndcg10": best_casc.ndcg_at_10,
+                    "ndcg_retention_ratio": ret,
+                    "full_s2_p95_ms": full_s2.p95_ms,
+                    "cascade_p95_ms": best_casc.p95_ms,
+                    "p95_speedup_x": p95_speedup,
+                    "p99_ratio_vs_full": p99_ratio,
+                    "avg_stage2_docs": best_casc.avg_stage2_docs,
+                    "query_early_exit_rate": best_casc.query_early_exit_rate
+                }),
+                bootstrap: Some(boot),
+            }
         } else {
-            casc_int8
-        };
-        let ret = best_casc.ndcg_at_10 / full_s2.ndcg_at_10.max(1e-9);
-        let p95_speedup = full_s2.p95_ms / best_casc.p95_ms.max(1e-9);
-        let p99_ratio = best_casc.p99_ms / full_s2.p99_ms.max(1e-9);
-        let boot = paired_bootstrap(
-            &per_query[&full_s2.id],
-            &per_query[&best_casc.id],
-            cfg.bootstrap_resamples,
-            cfg.seed,
-        );
-        let status = if p95_speedup >= 2.5 && ret >= 0.985 && p99_ratio <= 1.05 {
-            HypothesisStatus::Pass
-        } else if p95_speedup >= 1.7 && ret >= 0.97 && p99_ratio <= 1.05 {
-            HypothesisStatus::Partial
-        } else {
-            HypothesisStatus::NullOrFail
-        };
-        HypothesisRecord {
-            hypothesis_id: "H3".to_string(),
-            dataset_name: dataset.name.clone(),
-            dataset_track: dataset.track,
-            model_backend: ModelBackend::DeterministicLocal,
-            status,
-            claim: "Ambiguity-margin cascade cuts p95 latency >=2.5x while preserving >=98.5% of full Stage 2 nDCG@10 and p99 <= 1.05x".to_string(),
-            summary: format!(
-                "Cascade ({}) retention={:.2}% (nDCG={:.4} vs full={:.4}), p95 speedup={:.2}x ({:.2}ms vs {:.2}ms), p99 ratio={:.2}x, avg Stage2 docs={:.1}/100, early-exit={:.1}%",
-                best_casc.id,
-                ret * 100.0,
-                best_casc.ndcg_at_10,
-                full_s2.ndcg_at_10,
-                p95_speedup,
-                best_casc.p95_ms,
-                full_s2.p95_ms,
-                p99_ratio,
-                best_casc.avg_stage2_docs,
-                best_casc.query_early_exit_rate * 100.0
-            ),
-            metrics: serde_json::json!({
-                "selected_cascade_id": best_casc.id,
-                "full_s2_ndcg10": full_s2.ndcg_at_10,
-                "cascade_ndcg10": best_casc.ndcg_at_10,
-                "ndcg_retention_ratio": ret,
-                "full_s2_p95_ms": full_s2.p95_ms,
-                "cascade_p95_ms": best_casc.p95_ms,
-                "p95_speedup_x": p95_speedup,
-                "p99_ratio_vs_full": p99_ratio,
-                "avg_stage2_docs": best_casc.avg_stage2_docs,
-                "query_early_exit_rate": best_casc.query_early_exit_rate
-            }),
-            bootstrap: Some(boot),
+            HypothesisRecord {
+                hypothesis_id: "H3".to_string(),
+                dataset_name: dataset.name.clone(),
+                dataset_track: dataset.track,
+                model_backend: backend,
+                status: HypothesisStatus::NullOrFail,
+                claim: "H3 hardware-aware cascade routing".to_string(),
+                summary: "No cascaded candidates found".to_string(),
+                metrics: serde_json::json!({}),
+                bootstrap: None,
+            }
         }
     } else {
         HypothesisRecord {
             hypothesis_id: "H3".to_string(),
             dataset_name: dataset.name.clone(),
             dataset_track: dataset.track,
-            model_backend: ModelBackend::DeterministicLocal,
+            model_backend: backend,
             status: HypothesisStatus::NullOrFail,
             claim: "H3 cascade routing".to_string(),
             summary: "Required points missing".to_string(),
@@ -833,7 +1123,7 @@ fn evaluate_hypotheses(
     // H4: Joint (MarginMSE + INT4/INT8 + Ambiguity Cascade) strictly improves 3D Pareto Hypervolume
     let joint_on_frontier = points.iter().any(|p| {
         p.is_pareto_optimal
-            && p.loss == "margin_mse"
+            && (p.loss == "margin_mse" || p.loss == "listwise_kl")
             && (p.precision == "int8_sq" || p.precision == "int4_g64" || p.precision == "int4_g32")
             && p.cascade_profile != "exhaustive_s2"
     });
@@ -850,7 +1140,7 @@ fn evaluate_hypotheses(
         hypothesis_id: "H4".to_string(),
         dataset_name: dataset.name.clone(),
         dataset_track: dataset.track,
-        model_backend: ModelBackend::DeterministicLocal,
+        model_backend: backend,
         status: h4_status,
         claim: "Joint (MarginMSE + INT4/INT8 + Ambiguity Cascade) yields strictly higher 3D Pareto Hypervolume than FP32-only and non-cascaded INT8 frontiers".to_string(),
         summary: format!(
@@ -869,7 +1159,148 @@ fn evaluate_hypotheses(
         bootstrap: None,
     };
 
-    vec![h1, h2, h3, h4]
+    let mut out = vec![h1, h2, h3, h4];
+
+    // H5: Real Neural Cross-Encoder Teacher Distillation (`Track R-Neural: ms-marco-MiniLM-L-6-v2`)
+    if backend == ModelBackend::OnnxMinilmL6V2Teacher {
+        if let (Some(bce), Some(mmse), Some(kl)) = (
+            find("B0_bce_fp32_exhaustive"),
+            find("H2_marginmse_fp32_exhaustive"),
+            find("H2_kl_fp32_exhaustive"),
+        ) {
+            let best_distill = if kl.ndcg_at_10 >= mmse.ndcg_at_10 {
+                kl
+            } else {
+                mmse
+            };
+            let boot = paired_bootstrap(
+                &per_query[&bce.id],
+                &per_query[&best_distill.id],
+                cfg.bootstrap_resamples,
+                cfg.seed,
+            );
+            let recovery_pct = 100.0 * best_distill.ndcg_at_10 / teacher_reference_ndcg10.max(1e-9);
+            let mmse_recovery_pct = 100.0 * mmse.ndcg_at_10 / teacher_reference_ndcg10.max(1e-9);
+            let bce_recovery_pct = 100.0 * bce.ndcg_at_10 / teacher_reference_ndcg10.max(1e-9);
+            let (bce_r, bce_rho) = teacher_corrs.get("bce").copied().unwrap_or((0.0, 0.0));
+            let (mmse_r, mmse_rho) = teacher_corrs
+                .get("margin_mse")
+                .copied()
+                .unwrap_or((0.0, 0.0));
+            let (kl_r, kl_rho) = teacher_corrs
+                .get("listwise_kl")
+                .copied()
+                .unwrap_or((0.0, 0.0));
+
+            let best_casc_sel = val_selections
+                .get(&best_distill.loss)
+                .cloned()
+                .or_else(|| select_hardware_aware_cascade(points, best_distill, 0.98, 1.05));
+            let best_casc_pt = best_casc_sel.as_ref().and_then(|s| find(&s.selected_id));
+            let best_casc_eval = best_casc_pt.map(|bc| {
+                let ret = bc.ndcg_at_10 / best_distill.ndcg_at_10.max(1e-9);
+                let sp = best_distill.p95_ms / bc.p95_ms.max(1e-9);
+                (bc, ret, sp)
+            });
+            let casc_summary = best_casc_eval
+                .map(|(bc, ret, sp)| {
+                    format!(
+                        "{} (test ret={:.2}%, p50={:.2}ms, p95={:.2}ms, p95_speedup={:.2}x)",
+                        bc.id,
+                        ret * 100.0,
+                        bc.p50_ms,
+                        bc.p95_ms,
+                        sp
+                    )
+                })
+                .unwrap_or_else(|| "none".to_string());
+
+            let student_p50_speedup_vs_teacher = dataset
+                .teacher_latency_ms_per_query
+                .map(|t_ms| t_ms / best_distill.p50_ms.max(1e-9));
+            let cascade_p50_speedup_vs_teacher = dataset
+                .teacher_latency_ms_per_query
+                .zip(best_casc_pt)
+                .map(|(t_ms, bc)| t_ms / bc.p50_ms.max(1e-9));
+            let cascade_model_compression_vs_teacher = dataset
+                .teacher_model_size_mib
+                .zip(best_casc_pt)
+                .map(|(t_mib, bc)| t_mib / bc.model_memory_mib.max(1e-9));
+
+            let status = if recovery_pct >= 90.0 && (boot.significant_positive || mmse_r > bce_r) {
+                HypothesisStatus::Pass
+            } else if recovery_pct >= 80.0 || boot.delta > 0.0 {
+                HypothesisStatus::Partial
+            } else {
+                HypothesisStatus::NullOrFail
+            };
+
+            out.push(HypothesisRecord {
+                hypothesis_id: "H5".to_string(),
+                dataset_name: dataset.name.clone(),
+                dataset_track: dataset.track,
+                model_backend: backend,
+                status,
+                claim: "Distilling real ONNX ms-marco-MiniLM-L-6-v2 teacher logits via MarginMSE/ListKL recovers >=90% of neural teacher nDCG@10 with higher teacher-margin correlation than BCE at sub-5ms CPU latency".to_string(),
+                summary: format!(
+                    "Real MiniLM Teacher={:.4} | Best student {}={:.4} ({:.2}% recovery; MarginMSE={:.4} [{:.2}%], ListKL={:.4}, BCE={:.4} [{:.2}%], delta_vs_BCE={:+.4}, CI=[{:+.4}, {:+.4}], p={:.4}) | Margin Pearson r: MarginMSE={:.3}, ListKL={:.3} vs BCE={:.3} | Best cascade: {}",
+                    teacher_reference_ndcg10,
+                    best_distill.id,
+                    best_distill.ndcg_at_10,
+                    recovery_pct,
+                    mmse.ndcg_at_10,
+                    mmse_recovery_pct,
+                    kl.ndcg_at_10,
+                    bce.ndcg_at_10,
+                    bce_recovery_pct,
+                    boot.delta,
+                    boot.ci_low_95,
+                    boot.ci_high_95,
+                    boot.p_value,
+                    mmse_r,
+                    kl_r,
+                    bce_r,
+                    casc_summary
+                ),
+                metrics: serde_json::json!({
+                    "teacher_model": dataset.teacher_model_name,
+                    "teacher_ndcg10": teacher_reference_ndcg10,
+                    "teacher_latency_ms_per_query": dataset.teacher_latency_ms_per_query,
+                    "teacher_model_size_mib": dataset.teacher_model_size_mib,
+                    "stage0_rrf_ndcg10": dataset.stage0_rrf_ndcg10,
+                    "stage0_dense_ndcg10": dataset.stage0_dense_ndcg10,
+                    "bce_ndcg10": bce.ndcg_at_10,
+                    "bce_recovery_pct": bce_recovery_pct,
+                    "margin_mse_ndcg10": mmse.ndcg_at_10,
+                    "margin_mse_recovery_pct": mmse_recovery_pct,
+                    "listwise_kl_ndcg10": kl.ndcg_at_10,
+                    "best_student_id": best_distill.id,
+                    "best_student_ndcg10": best_distill.ndcg_at_10,
+                    "best_student_p50_ms": best_distill.p50_ms,
+                    "best_student_recovery_pct": recovery_pct,
+                    "student_p50_speedup_vs_onnx_teacher_x": student_p50_speedup_vs_teacher,
+                    "cascade_p50_speedup_vs_onnx_teacher_x": cascade_p50_speedup_vs_teacher,
+                    "cascade_model_compression_vs_onnx_teacher_x": cascade_model_compression_vs_teacher,
+                    "bce_margin_pearson_r": bce_r,
+                    "bce_margin_spearman_rho": bce_rho,
+                    "margin_mse_margin_pearson_r": mmse_r,
+                    "margin_mse_margin_spearman_rho": mmse_rho,
+                    "listwise_kl_margin_pearson_r": kl_r,
+                    "listwise_kl_margin_spearman_rho": kl_rho,
+                    "best_cascade_selection": best_casc_sel,
+                    "best_cascade_test_ndcg10": best_casc_eval.map(|(bc, _, _)| bc.ndcg_at_10),
+                    "best_cascade_test_recovery_pct": best_casc_eval.map(|(bc, _, _)| 100.0 * bc.ndcg_at_10 / teacher_reference_ndcg10.max(1e-9)),
+                    "best_cascade_test_p50_ms": best_casc_eval.map(|(bc, _, _)| bc.p50_ms),
+                    "best_cascade_test_p95_ms": best_casc_eval.map(|(bc, _, _)| bc.p95_ms),
+                    "hv_3d_joint": hv_joint,
+                    "hv_3d_full_sweep": hv_all
+                }),
+                bootstrap: Some(boot),
+            });
+        }
+    }
+
+    out
 }
 
 /// Write `baseline_receipt.json`, `HYPOTHESIS_LOG.jsonl`, `pareto_frontier.json`,

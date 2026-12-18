@@ -32,8 +32,127 @@ pub struct ParetoPoint {
     pub avg_stage2_docs: f64,
     pub query_early_exit_rate: f64,
     pub is_pareto_optimal: bool,
+    /// Optional percentage of Reference/Neural Teacher nDCG@10 recovered (`100 * ndcg / teacher_ndcg`).
+    #[serde(default)]
+    pub teacher_recovery_pct: Option<f64>,
     pub checkpoint_logical_hash: String,
     pub bootstrap_vs_b0: Option<BootstrapResult>,
+}
+
+/// Output of the hardware-aware Pareto cascade auto-selector (`H3-v2`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CascadeSelectionResult {
+    pub selected_id: String,
+    pub selected_precision: String,
+    pub selected_profile: String,
+    pub meets_constraints: bool,
+    pub qualified_count: usize,
+    pub retention_ratio: f64,
+    pub p95_speedup_x: f64,
+    pub p99_ratio: f64,
+    pub reason: String,
+}
+
+/// Hardware-aware Pareto cascade auto-selector (`H3-v2`).
+///
+/// Inspects measured latency (`p95_ms`, `p99_ms`), memory (`memory_mib`), and quality
+/// retention (`ndcg_at_10 / full_s2.ndcg_at_10`) across all cascaded configurations matching
+/// `full_s2.loss` (excluding `exhaustive_s2`), and selects the **lowest measured `p95_ms`**
+/// configuration that satisfies both `retention >= min_retention` and `p99_ratio <= max_p99_ratio`
+/// (breaking ties by lowest `memory_mib`, then highest `ndcg_at_10`).
+///
+/// On CPUs lacking native INT4 VNNI (e.g. Zen 2), this automatically picks fast quantized
+/// INT8+SmoothQuant cascades; on hardware where INT4 kernels beat INT8 in latency, it
+/// automatically switches to INT4 without hardcoding precision.
+pub fn select_hardware_aware_cascade(
+    points: &[ParetoPoint],
+    full_s2: &ParetoPoint,
+    min_retention: f64,
+    max_p99_ratio: f64,
+) -> Option<CascadeSelectionResult> {
+    let cascaded: Vec<&ParetoPoint> = points
+        .iter()
+        .filter(|p| p.loss == full_s2.loss && p.cascade_profile != "exhaustive_s2")
+        .collect();
+    if cascaded.is_empty() {
+        return None;
+    }
+
+    let full_ndcg = full_s2.ndcg_at_10.max(1e-9);
+    let full_p95 = full_s2.p95_ms.max(1e-9);
+    let full_p99 = full_s2.p99_ms.max(1e-9);
+
+    let mut qualified: Vec<&ParetoPoint> = cascaded
+        .iter()
+        .copied()
+        .filter(|p| {
+            let ret = p.ndcg_at_10 / full_ndcg;
+            let p99_r = p.p99_ms / full_p99;
+            ret >= min_retention && p99_r <= max_p99_ratio
+        })
+        .collect();
+
+    if !qualified.is_empty() {
+        qualified.sort_by(|a, b| {
+            a.p95_ms
+                .total_cmp(&b.p95_ms)
+                .then_with(|| a.memory_mib.total_cmp(&b.memory_mib))
+                .then_with(|| b.ndcg_at_10.total_cmp(&a.ndcg_at_10))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let best = qualified[0];
+        let ret = best.ndcg_at_10 / full_ndcg;
+        let speedup = full_p95 / best.p95_ms.max(1e-9);
+        let p99_r = best.p99_ms / full_p99;
+        return Some(CascadeSelectionResult {
+            selected_id: best.id.clone(),
+            selected_precision: best.precision.clone(),
+            selected_profile: best.cascade_profile.clone(),
+            meets_constraints: true,
+            qualified_count: qualified.len(),
+            retention_ratio: ret,
+            p95_speedup_x: speedup,
+            p99_ratio: p99_r,
+            reason: format!(
+                "lowest measured p95 ({:.2}ms, {:.2}x speedup) among {} configs meeting ret>={:.1}% & p99<={:.2}x",
+                best.p95_ms,
+                speedup,
+                qualified.len(),
+                min_retention * 100.0,
+                max_p99_ratio
+            ),
+        });
+    }
+
+    // Honest fallback: no cascade met both constraints; pick highest retention (then lowest p95)
+    let mut fallback = cascaded;
+    fallback.sort_by(|a, b| {
+        b.ndcg_at_10
+            .total_cmp(&a.ndcg_at_10)
+            .then_with(|| a.p95_ms.total_cmp(&b.p95_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let best = fallback[0];
+    let ret = best.ndcg_at_10 / full_ndcg;
+    let speedup = full_p95 / best.p95_ms.max(1e-9);
+    let p99_r = best.p99_ms / full_p99;
+    Some(CascadeSelectionResult {
+        selected_id: best.id.clone(),
+        selected_precision: best.precision.clone(),
+        selected_profile: best.cascade_profile.clone(),
+        meets_constraints: false,
+        qualified_count: 0,
+        retention_ratio: ret,
+        p95_speedup_x: speedup,
+        p99_ratio: p99_r,
+        reason: format!(
+            "no cascade met ret>={:.1}% & p99<={:.2}x; honest fallback to highest-retention cascade ({:.2}% ret, {:.2}x speedup)",
+            min_retention * 100.0,
+            max_p99_ratio,
+            ret * 100.0,
+            speedup
+        ),
+    })
 }
 
 /// Shared reference normalization box for apples-to-apples 3D Hypervolume comparisons.
@@ -190,12 +309,15 @@ fn area_2d_skyline(skyline: &[(f64, f64)]) -> f64 {
 /// Export all sweep points as a clean CSV string.
 pub fn to_csv(points: &[ParetoPoint]) -> String {
     let mut out = String::from(
-        "id,label,loss,precision,cascade_profile,ndcg_at_10,mrr_at_10,recall_at_10,p50_ms,p50_iqr_ms,p95_ms,p95_iqr_ms,p99_ms,p99_iqr_ms,qps,memory_mib,model_memory_mib,bank_memory_mib,avg_stage2_docs,query_early_exit_rate,is_pareto_optimal,checkpoint_logical_hash\n",
+        "id,label,loss,precision,cascade_profile,ndcg_at_10,mrr_at_10,recall_at_10,p50_ms,p50_iqr_ms,p95_ms,p95_iqr_ms,p99_ms,p99_iqr_ms,qps,memory_mib,model_memory_mib,bank_memory_mib,avg_stage2_docs,query_early_exit_rate,is_pareto_optimal,teacher_recovery_pct,checkpoint_logical_hash\n",
     );
     for p in points {
+        let rec_str = p
+            .teacher_recovery_pct
+            .map_or_else(String::new, |v| format!("{v:.2}"));
         let _ = writeln!(
             out,
-            "{},{},{},{},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{:.4},{:.4},{:.4},{:.2},{:.4},{},{}",
+            "{},{},{},{},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{:.4},{:.4},{:.4},{:.2},{:.4},{},{},{}",
             p.id,
             p.label,
             p.loss,
@@ -217,6 +339,7 @@ pub fn to_csv(points: &[ParetoPoint]) -> String {
             p.avg_stage2_docs,
             p.query_early_exit_rate,
             p.is_pareto_optimal,
+            rec_str,
             p.checkpoint_logical_hash,
         );
     }

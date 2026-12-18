@@ -176,15 +176,24 @@ impl CascadeRouter {
                 .then_with(|| candidates[a].doc_id.cmp(&candidates[b].doc_id))
         });
 
-        let mean = s1_scores.iter().copied().sum::<f32>() / (n as f32);
-        let var = s1_scores
+        // Compute dispersion strictly over actually evaluated Stage 1 scores so PLAID tail-pruning
+        // offset cliffs do not artificially inflate sigma and over-widen the escalation band.
+        let stat_n = s1_eval.min(n).max(1);
+        let mean = s1_order
             .iter()
-            .map(|&s| {
-                let d = s - mean;
+            .take(stat_n)
+            .map(|&i| s1_scores[i])
+            .sum::<f32>()
+            / (stat_n as f32);
+        let var = s1_order
+            .iter()
+            .take(stat_n)
+            .map(|&i| {
+                let d = s1_scores[i] - mean;
                 d * d
             })
             .sum::<f32>()
-            / (n as f32);
+            / (stat_n as f32);
         let sigma = var.sqrt();
 
         let k = self.config.top_k.min(n).max(1);

@@ -37,6 +37,7 @@ fn analytical_backprop_matches_central_finite_differences() {
         doc_id: "d0".to_string(),
         stage0_rank: 2,
         stage0_score: 7.5,
+        stage0_dense_score: None,
         tokens: Arc::new(enc.encode_text(
             "quantization study smoothquant int4 reduces tail latency in production",
             10,
@@ -206,6 +207,7 @@ fn exact_3d_hypervolume_matches_analytical_union_of_boxes() {
         avg_stage2_docs: 100.0,
         query_early_exit_rate: 0.0,
         is_pareto_optimal: false,
+        teacher_recovery_pct: None,
         checkpoint_logical_hash: "h".to_string(),
         bootstrap_vs_b0: None,
     };

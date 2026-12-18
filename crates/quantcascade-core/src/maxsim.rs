@@ -449,8 +449,12 @@ impl MaxSimScorer {
                     .enumerate()
                     .map(|(idx, c)| {
                         let bidx = c.bank_index.unwrap_or(0);
+                        let dense_bonus = c
+                            .stage0_dense_score
+                            .map_or(0.0, |z| 0.25 * (z * 0.4).tanh());
                         let cs = plaid_idx.coarse_score(&q_table, &query.idf_weights, bidx, 0.15)
-                            + self.stage0_prior_weight * (c.stage0_score * 0.1).tanh();
+                            + self.stage0_prior_weight * (c.stage0_score * 0.1).tanh()
+                            + dense_bonus;
                         (idx, cs)
                     })
                     .collect();
@@ -460,12 +464,15 @@ impl MaxSimScorer {
                 let mut min_full = f32::INFINITY;
                 for &(idx, _) in coarse.iter().take(prune_m) {
                     let c = &candidates[idx];
+                    let dense_bonus = c
+                        .stage0_dense_score
+                        .map_or(0.0, |z| 0.25 * (z * 0.4).tanh());
                     let s = match (bank, c.bank_index) {
                         (Some(b), Some(bi)) => {
                             self.score_quantized_doc(&prepared, &b.docs[bi], c.stage0_score)
                         }
                         _ => self.score_fp32_doc(&prepared, &c.tokens, c.stage0_score),
-                    };
+                    } + dense_bonus;
                     scores[idx] = s;
                     if s < min_full {
                         min_full = s;
@@ -482,12 +489,15 @@ impl MaxSimScorer {
 
         let mut scores = Vec::with_capacity(n);
         for c in candidates {
+            let dense_bonus = c
+                .stage0_dense_score
+                .map_or(0.0, |z| 0.25 * (z * 0.4).tanh());
             let s = match (bank, c.bank_index) {
                 (Some(b), Some(bi)) => {
                     self.score_quantized_doc(&prepared, &b.docs[bi], c.stage0_score)
                 }
                 _ => self.score_fp32_doc(&prepared, &c.tokens, c.stage0_score),
-            };
+            } + dense_bonus;
             scores.push(s);
         }
         (scores, n)

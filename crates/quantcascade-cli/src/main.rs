@@ -7,9 +7,11 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use quantcascade_bench::autoresearch::{
-    run_autoresearch_sweep, write_sha256_manifest, SweepConfig,
+    run_autoresearch_sweep, write_sha256_manifest, HypothesisRecord, SweepConfig,
 };
-use quantcascade_bench::datasets::{generate_synth_hardneg_dataset, load_beir_rerank_dataset};
+use quantcascade_bench::datasets::{
+    generate_synth_hardneg_dataset, load_beir_neural_teacher_dataset, load_beir_rerank_dataset,
+};
 use quantcascade_bench::metrics::{mrr_at_k, ndcg_at_k, recall_at_k};
 use quantcascade_bench::pareto::{render_pareto_svg, to_csv};
 use quantcascade_bench::stats::benchmark_warm_latency;
@@ -88,6 +90,15 @@ enum Commands {
         /// Path to BEIR directory (required when `--dataset beir`)
         #[arg(long)]
         beir_dir: Option<PathBuf>,
+        /// Optional real ONNX cross-encoder teacher JSONL (`minilm_ce_*_top100.jsonl`) for Track R-Neural (`H5`)
+        #[arg(long)]
+        teacher_jsonl: Option<PathBuf>,
+        /// Model backend provenance label (`deterministic_local | onnx_minilm_l6_v2_teacher | onnx_neural`)
+        #[arg(long, default_value = "deterministic_local")]
+        model_backend: String,
+        /// Optional human-readable teacher model identifier for receipts
+        #[arg(long, default_value = "Xenova/ms-marco-MiniLM-L-6-v2")]
+        teacher_model_name: String,
         /// Dataset label (e.g. `scifact`, `nfcorpus`, `quantcascade-synth-hardneg`)
         #[arg(long)]
         name: Option<String>,
@@ -101,6 +112,35 @@ enum Commands {
         synth_eval_queries: usize,
         #[arg(long, default_value_t = 240)]
         train_queries: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Run Track R-Neural distillation & 3D Pareto sweeps against real ONNX MiniLM teacher JSONLs.
+    EvalNeural {
+        /// Output directory (preserves existing v0.1 files, appends Track R-Neural to HYPOTHESIS_LOG.jsonl,
+        /// writes `pareto_neural_{scifact,nfcorpus}.{json,csv,svg}` and updates `SHA256SUMS.json`).
+        #[arg(long, default_value = "results")]
+        output_dir: PathBuf,
+        /// Path to real BEIR `scifact` directory
+        #[arg(long)]
+        scifact_dir: Option<PathBuf>,
+        /// Path to real ONNX MiniLM teacher JSONL for BEIR `scifact`
+        #[arg(long)]
+        scifact_teacher_jsonl: Option<PathBuf>,
+        /// Path to real BEIR `nfcorpus` directory
+        #[arg(long)]
+        nfcorpus_dir: Option<PathBuf>,
+        /// Path to real ONNX MiniLM teacher JSONL for BEIR `nfcorpus`
+        #[arg(long)]
+        nfcorpus_teacher_jsonl: Option<PathBuf>,
+        /// Model backend provenance label
+        #[arg(long, default_value = "onnx_minilm_l6_v2_teacher")]
+        model_backend: String,
+        /// Teacher model provenance identifier
+        #[arg(long, default_value = "Xenova/ms-marco-MiniLM-L-6-v2")]
+        teacher_model_name: String,
+        #[arg(long, default_value_t = 14)]
+        epochs: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
@@ -312,6 +352,9 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Pareto {
             dataset,
             beir_dir,
+            teacher_jsonl,
+            model_backend,
+            teacher_model_name,
             name,
             output_dir,
             epochs,
@@ -319,9 +362,18 @@ fn run(cli: Cli) -> Result<(), String> {
             train_queries,
             seed,
         } => {
+            let backend = ModelBackend::parse_label(&model_backend)
+                .ok_or_else(|| format!("unsupported --model-backend '{model_backend}'"))?;
             let sweep_cfg = SweepConfig {
                 seed,
                 epochs,
+                model_backend: if teacher_jsonl.is_some()
+                    && backend == ModelBackend::DeterministicLocal
+                {
+                    ModelBackend::OnnxMinilmL6V2Teacher
+                } else {
+                    backend
+                },
                 ..SweepConfig::default()
             };
             let ds = match dataset.as_str() {
@@ -341,15 +393,28 @@ fn run(cli: Cli) -> Result<(), String> {
                             .unwrap_or("beir")
                             .to_string()
                     });
-                    load_beir_rerank_dataset(
-                        &ds_name,
-                        &dir,
-                        &sweep_cfg.model_config,
-                        100,
-                        train_queries,
-                        seed,
-                    )
-                    .map_err(|e| e.to_string())?
+                    if let Some(tpath) = teacher_jsonl {
+                        load_beir_neural_teacher_dataset(
+                            &ds_name,
+                            &dir,
+                            &tpath,
+                            &teacher_model_name,
+                            &sweep_cfg.model_config,
+                            train_queries,
+                            seed,
+                        )
+                        .map_err(|e| e.to_string())?
+                    } else {
+                        load_beir_rerank_dataset(
+                            &ds_name,
+                            &dir,
+                            &sweep_cfg.model_config,
+                            100,
+                            train_queries,
+                            seed,
+                        )
+                        .map_err(|e| e.to_string())?
+                    }
                 }
                 other => {
                     return Err(format!(
@@ -370,6 +435,177 @@ fn run(cli: Cli) -> Result<(), String> {
                 report.pareto_frontier_ids.len(),
                 report.points.len()
             );
+            Ok(())
+        }
+        Commands::EvalNeural {
+            output_dir,
+            scifact_dir,
+            scifact_teacher_jsonl,
+            nfcorpus_dir,
+            nfcorpus_teacher_jsonl,
+            model_backend,
+            teacher_model_name,
+            epochs,
+            seed,
+        } => {
+            fs::create_dir_all(&output_dir).map_err(|e| e.to_string())?;
+            let backend = ModelBackend::parse_label(&model_backend)
+                .ok_or_else(|| format!("unsupported --model-backend '{model_backend}'"))?;
+            let sweep_cfg = SweepConfig {
+                seed,
+                epochs,
+                model_backend: backend,
+                ..SweepConfig::default()
+            };
+
+            let mut neural_reports = Vec::new();
+
+            if let (Some(dir), Some(tpath)) = (scifact_dir, scifact_teacher_jsonl) {
+                eprintln!(
+                    "[eval-neural] starting Track R-Neural (beir-scifact + MiniLM-L-6-v2)..."
+                );
+                let ds = load_beir_neural_teacher_dataset(
+                    "beir-scifact-neural",
+                    &dir,
+                    &tpath,
+                    &teacher_model_name,
+                    &sweep_cfg.model_config,
+                    240,
+                    seed,
+                )
+                .map_err(|e| e.to_string())?;
+                let rep =
+                    run_autoresearch_sweep(&ds, &sweep_cfg, None).map_err(|e| e.to_string())?;
+                fs::write(
+                    output_dir.join("pareto_neural_scifact.json"),
+                    serde_json::to_vec_pretty(&rep).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                fs::write(
+                    output_dir.join("pareto_neural_scifact.csv"),
+                    to_csv(&rep.points),
+                )
+                .map_err(|e| e.to_string())?;
+                fs::write(
+                    output_dir.join("pareto_neural_scifact.svg"),
+                    render_pareto_svg(
+                        &rep.points,
+                        "quantcascade v0.2 3D Pareto — BEIR SciFact (Track R-Neural: MiniLM-L-6-v2)",
+                        rep.hypervolume_all_3d,
+                    ),
+                )
+                .map_err(|e| e.to_string())?;
+                neural_reports.push(rep);
+            }
+
+            if let (Some(dir), Some(tpath)) = (nfcorpus_dir, nfcorpus_teacher_jsonl) {
+                eprintln!(
+                    "[eval-neural] starting Track R-Neural (beir-nfcorpus + MiniLM-L-6-v2)..."
+                );
+                let ds = load_beir_neural_teacher_dataset(
+                    "beir-nfcorpus-neural",
+                    &dir,
+                    &tpath,
+                    &teacher_model_name,
+                    &sweep_cfg.model_config,
+                    240,
+                    seed,
+                )
+                .map_err(|e| e.to_string())?;
+                let rep =
+                    run_autoresearch_sweep(&ds, &sweep_cfg, None).map_err(|e| e.to_string())?;
+                fs::write(
+                    output_dir.join("pareto_neural_nfcorpus.json"),
+                    serde_json::to_vec_pretty(&rep).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                fs::write(
+                    output_dir.join("pareto_neural_nfcorpus.csv"),
+                    to_csv(&rep.points),
+                )
+                .map_err(|e| e.to_string())?;
+                fs::write(
+                    output_dir.join("pareto_neural_nfcorpus.svg"),
+                    render_pareto_svg(
+                        &rep.points,
+                        "quantcascade v0.2 3D Pareto — BEIR NFCorpus (Track R-Neural: MiniLM-L-6-v2)",
+                        rep.hypervolume_all_3d,
+                    ),
+                )
+                .map_err(|e| e.to_string())?;
+                neural_reports.push(rep);
+            }
+
+            if neural_reports.is_empty() {
+                return Err("provide at least one (--scifact-dir & --scifact-teacher-jsonl) or (--nfcorpus-dir & --nfcorpus-teacher-jsonl)".to_string());
+            }
+
+            // Write Track R-Neural baseline receipt bundle
+            let receipts: Vec<_> = neural_reports.iter().map(|r| &r.baseline_receipt).collect();
+            let receipt_bundle = serde_json::json!({
+                "schema_version": "1.1",
+                "project": "quantcascade",
+                "model_backend": backend.as_str(),
+                "teacher_model": teacher_model_name,
+                "baselines": receipts
+            });
+            fs::write(
+                output_dir.join("neural_baseline_receipt.json"),
+                serde_json::to_vec_pretty(&receipt_bundle).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+
+            // Merge Track R-Neural hypotheses cleanly into HYPOTHESIS_LOG.jsonl (idempotent: preserves v0.1 entries!)
+            let hyp_path = output_dir.join("HYPOTHESIS_LOG.jsonl");
+            let mut merged: Vec<HypothesisRecord> = Vec::new();
+            let new_keys: std::collections::HashSet<(String, ModelBackend)> = neural_reports
+                .iter()
+                .map(|r| (r.dataset_name.clone(), r.model_backend))
+                .collect();
+            if hyp_path.exists() {
+                if let Ok(existing) = fs::read_to_string(&hyp_path) {
+                    for line in existing.lines() {
+                        let t = line.trim();
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if let Ok(rec) = serde_json::from_str::<HypothesisRecord>(t) {
+                            if !new_keys.contains(&(rec.dataset_name.clone(), rec.model_backend)) {
+                                merged.push(rec);
+                            }
+                        }
+                    }
+                }
+            }
+            for rep in &neural_reports {
+                merged.extend(rep.hypotheses.iter().cloned());
+            }
+            let mut hyp_out = String::new();
+            for rec in &merged {
+                hyp_out.push_str(&serde_json::to_string(rec).map_err(|e| e.to_string())?);
+                hyp_out.push('\n');
+            }
+            fs::write(&hyp_path, hyp_out.as_bytes()).map_err(|e| e.to_string())?;
+
+            // Recompute SHA256SUMS.json over ALL files in output_dir
+            write_sha256_manifest(&output_dir).map_err(|e| e.to_string())?;
+
+            for rep in &neural_reports {
+                println!(
+                    "\n=== {} ({}) | RRF={:.4} | BGE={:.4} | RealMiniLM={:.4} | B0={:.4} | HV_3D={:.4} ===",
+                    rep.dataset_name,
+                    rep.dataset_track.as_str(),
+                    rep.baseline_receipt.stage0_rrf_ndcg10.unwrap_or(0.0),
+                    rep.baseline_receipt.stage0_dense_ndcg10.unwrap_or(0.0),
+                    rep.baseline_receipt.teacher_reference_ndcg10,
+                    rep.baseline_receipt.b0_point.ndcg_at_10,
+                    rep.hypervolume_all_3d
+                );
+                println!("{}", rep.ascii_plot);
+                for h in &rep.hypotheses {
+                    println!("  [{}] {:?}: {}", h.hypothesis_id, h.status, h.summary);
+                }
+            }
             Ok(())
         }
         Commands::Eval {
