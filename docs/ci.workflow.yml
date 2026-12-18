@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "sourodeep/*"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-test:
+    name: Format, Clippy, Test & Dual-Build Determinism
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check optional onnx feature compilation
+        run: cargo check -p quantcascade-core --features onnx
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+      - name: Verify dual-build .qcr logical_hash determinism
+        run: cargo test --test dual_build_determinism

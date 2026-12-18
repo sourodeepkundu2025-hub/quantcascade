@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "project": "quantcascade",
+  "seed": 42,
+  "bootstrap_resamples": 2000,
+  "latency_warmup_reps": 1,
+  "latency_timed_reps": 5,
+  "top_k": 10,
+  "candidate_pool_size": 100,
+  "model": {
+    "token_dim": 128,
+    "proj_dim": 64,
+    "num_heads": 4,
+    "mlp_hidden1": 256,
+    "mlp_hidden2": 128,
+    "max_query_tokens": 12,
+    "max_doc_tokens": 24,
+    "plaid_centroids": 64
+  },
+  "distillation": {
+    "epochs": 14,
+    "learning_rate": 0.004,
+    "weight_decay": 0.0001,
+    "grad_clip_norm": 2.0,
+    "kl_temperature": 2.0,
+    "hinge_margin": 1.0,
+    "losses": ["bce", "pairwise_hinge", "listwise_kl", "margin_mse"]
+  },
+  "precisions": [
+    { "name": "fp32", "precision": "Fp32", "smoothquant_alpha": null },
+    { "name": "fp16_sim", "precision": "Fp16Sim", "smoothquant_alpha": null },
+    { "name": "int8", "precision": "Int8PerChannel", "smoothquant_alpha": null },
+    { "name": "int8_sq", "precision": "Int8PerChannel", "smoothquant_alpha": 0.5 },
+    { "name": "int4_g128", "precision": { "Int4Groupwise": 128 }, "smoothquant_alpha": null },
+    { "name": "int4_g64", "precision": { "Int4Groupwise": 64 }, "smoothquant_alpha": null },
+    { "name": "int4_g32", "precision": { "Int4Groupwise": 32 }, "smoothquant_alpha": null }
+  ],
+  "cascade_profiles": [
+    { "name": "exhaustive_s2", "tau_query": 1000000.0, "rho_min": 1.0, "w_low": 1000000.0, "w_high": 1000000.0 },
+    { "name": "band_conservative", "tau_query": 1.4, "rho_min": 0.65, "w_low": 0.9, "w_high": 4.0 },
+    { "name": "band_balanced", "tau_query": 0.85, "rho_min": 0.45, "w_low": 0.55, "w_high": 3.5 },
+    { "name": "band_aggressive", "tau_query": 0.45, "rho_min": 0.25, "w_low": 0.30, "w_high": 2.5 },
+    { "name": "stage1_only", "tau_query": 0.0, "rho_min": -1.0, "w_low": 0.0, "w_high": 0.0 }
+  ]
+}

@@ -1,0 +1,48 @@
+[workspace]
+members = [
+    ".",
+    "crates/quantcascade-core",
+    "crates/quantcascade-distill",
+    "crates/quantcascade-bench",
+    "crates/quantcascade-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+authors = ["Sourodeep Kundu"]
+repository = "https://github.com/sourodeepkundu2025-hub/quantcascade"
+description = "Multi-precision quantized & MarginMSE-distilled cascade reranker with 3D Pareto frontier optimization in pure Rust"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+sha2 = "0.10"
+rayon = "1.10"
+clap = { version = "4.5", features = ["derive"] }
+
+[package]
+name = "quantcascade"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[dependencies]
+quantcascade-core = { path = "crates/quantcascade-core" }
+quantcascade-distill = { path = "crates/quantcascade-distill" }
+quantcascade-bench = { path = "crates/quantcascade-bench" }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

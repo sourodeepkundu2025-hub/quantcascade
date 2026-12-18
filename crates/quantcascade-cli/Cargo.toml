@@ -1,0 +1,19 @@
+[package]
+name = "quantcascade-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CLI for quantcascade distillation, quantization, cascade reranking, and 3D Pareto frontier evaluation"
+
+[[bin]]
+name = "quantcascade"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+quantcascade-bench = { path = "../quantcascade-bench" }
+quantcascade-core = { path = "../quantcascade-core" }
+quantcascade-distill = { path = "../quantcascade-distill" }
+serde_json.workspace = true

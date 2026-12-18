@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 540" width="900" height="540" style="background:#ffffff;font-family:-apple-system,Segoe UI,Roboto,sans-serif;">
+  <rect x="0" y="0" width="900" height="540" fill="#f8fafc"/>
+  <rect x="82" y="66" width="603" height="406" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="82" y="30" font-size="18" font-weight="700" fill="#0f172a">quantcascade 3D Pareto Frontier — beir-scifact (real_public_beir)</text>
+  <text x="82" y="50" font-size="12" fill="#475569">3D Pareto Frontier (nDCG@10 ↑, p95 Latency ↓, Resident Memory MiB ↓) · Exact 3D Hypervolume = 0.5217</text>
+  <line x1="82.0" y1="66" x2="82.0" y2="472.0" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="82.0" y="492.0" font-size="11" fill="#475569" text-anchor="middle">0.00</text>
+  <line x1="82" y1="472.0" x2="685.0" y2="472.0" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="72.0" y="476.0" font-size="11" fill="#475569" text-anchor="end">0.500</text>
+  <line x1="202.6" y1="66" x2="202.6" y2="472.0" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="202.6" y="492.0" font-size="11" fill="#475569" text-anchor="middle">6.39</text>
+  <line x1="82" y1="390.8" x2="685.0" y2="390.8" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="72.0" y="394.8" font-size="11" fill="#475569" text-anchor="end">0.530</text>
+  <line x1="323.2" y1="66" x2="323.2" y2="472.0" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="323.2" y="492.0" font-size="11" fill="#475569" text-anchor="middle">12.77</text>
+  <line x1="82" y1="309.6" x2="685.0" y2="309.6" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="72.0" y="313.6" font-size="11" fill="#475569" text-anchor="end">0.560</text>
+  <line x1="443.8" y1="66" x2="443.8" y2="472.0" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="443.8" y="492.0" font-size="11" fill="#475569" text-anchor="middle">19.16</text>
+  <line x1="82" y1="228.4" x2="685.0" y2="228.4" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="72.0" y="232.4" font-size="11" fill="#475569" text-anchor="end">0.590</text>
+  <line x1="564.4" y1="66" x2="564.4" y2="472.0" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="564.4" y="492.0" font-size="11" fill="#475569" text-anchor="middle">25.55</text>
+  <line x1="82" y1="147.2" x2="685.0" y2="147.2" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="72.0" y="151.2" font-size="11" fill="#475569" text-anchor="end">0.620</text>
+  <line x1="685.0" y1="66" x2="685.0" y2="472.0" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="685.0" y="492.0" font-size="11" fill="#475569" text-anchor="middle">31.93</text>
+  <line x1="82" y1="66.0" x2="685.0" y2="66.0" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="72.0" y="70.0" font-size="11" fill="#475569" text-anchor="end">0.650</text>
+  <text x="383.5" y="522.0" font-size="13" font-weight="600" fill="#0f172a" text-anchor="middle">p95 Rerank Latency (ms) — lower is better</text>
+  <text x="24" y="269.0" font-size="13" font-weight="600" fill="#0f172a" text-anchor="middle" transform="rotate(-90 24 269.0)">nDCG@10 — higher is better</text>
+  <polyline points="88.9,350.7 99.9,347.1 137.9,234.4 216.6,153.8 401.6,147.6" fill="none" stroke="#0f766e" stroke-width="2.2" stroke-dasharray="6,4" opacity="0.85"/>
+  <circle cx="206.1" cy="390.4" r="16.0" fill="#dc2626" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>B0: BCE FP32 Exhaustive: nDCG@10=0.5305, p95=6.57ms, mem=60.71MiB</title></circle>
+  <text x="120.1" y="408.4" font-size="11" font-weight="700" fill="#b91c1c">B0 (FP32 BCE)</text>
+  <circle cx="204.5" cy="252.3" r="16.0" fill="#dc2626" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>Hinge FP32 Exhaustive: nDCG@10=0.5813, p95=6.49ms, mem=60.71MiB</title></circle>
+  <circle cx="205.3" cy="246.1" r="16.0" fill="#dc2626" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE FP32 Exhaustive: nDCG@10=0.5835, p95=6.53ms, mem=60.71MiB</title></circle>
+  <circle cx="457.3" cy="246.1" r="12.8" fill="#ea580c" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE fp16_sim Exhaustive: nDCG@10=0.5835, p95=19.87ms, mem=30.36MiB</title></circle>
+  <circle cx="219.5" cy="252.1" r="10.6" fill="#0284c7" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE int8_sq Exhaustive: nDCG@10=0.5813, p95=7.28ms, mem=15.66MiB</title></circle>
+  <circle cx="568.7" cy="296.8" r="9.1" fill="#059669" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE int4_g64 Exhaustive: nDCG@10=0.5649, p95=25.77ms, mem=8.54MiB</title></circle>
+  <circle cx="640.3" cy="281.5" r="9.3" fill="#0d9488" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE int4_g32 Exhaustive: nDCG@10=0.5705, p95=29.57ms, mem=9.49MiB</title></circle>
+  <circle cx="205.1" cy="346.6" r="10.6" fill="#2563eb" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>BCE INT8 Exhaustive: nDCG@10=0.5466, p95=6.52ms, mem=15.65MiB</title></circle>
+  <circle cx="184.2" cy="249.4" r="16.0" fill="#dc2626" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE fp32 band_balanced: nDCG@10=0.5823, p95=5.41ms, mem=60.90MiB</title></circle>
+  <circle cx="178.4" cy="258.6" r="10.6" fill="#0284c7" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE int8_sq band_balanced: nDCG@10=0.5789, p95=5.10ms, mem=15.85MiB</title></circle>
+  <circle cx="171.9" cy="260.7" r="10.6" fill="#0284c7" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE int8_sq band_aggressive: nDCG@10=0.5782, p95=4.76ms, mem=15.85MiB</title></circle>
+  <circle cx="404.1" cy="309.7" r="9.2" fill="#059669" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE int4_g64 band_balanced: nDCG@10=0.5601, p95=17.06ms, mem=8.73MiB</title></circle>
+  <circle cx="384.9" cy="299.4" r="9.2" fill="#059669" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE int4_g64 band_aggressive: nDCG@10=0.5640, p95=16.04ms, mem=8.73MiB</title></circle>
+  <circle cx="429.9" cy="291.8" r="9.4" fill="#0d9488" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE int4_g32 band_balanced: nDCG@10=0.5667, p95=18.43ms, mem=9.68MiB</title></circle>
+  <circle cx="107.0" cy="348.8" r="9.4" fill="#0d9488" fill-opacity="0.42" stroke="#64748b" stroke-width="0.9"><title>MarginMSE int4_g32 stage1_only: nDCG@10=0.5458, p95=1.32ms, mem=9.68MiB</title></circle>
+  <circle cx="216.6" cy="153.8" r="16.0" fill="#dc2626" fill-opacity="0.92" stroke="#0f172a" stroke-width="2"><title>ListKL FP32 Exhaustive: nDCG@10=0.6175, p95=7.13ms, mem=60.71MiB</title></circle>
+  <circle cx="200.3" cy="253.5" r="10.6" fill="#2563eb" fill-opacity="0.92" stroke="#0f172a" stroke-width="2"><title>MarginMSE int8 Exhaustive: nDCG@10=0.5808, p95=6.27ms, mem=15.65MiB</title></circle>
+  <circle cx="363.4" cy="285.3" r="9.0" fill="#7c3aed" fill-opacity="0.92" stroke="#0f172a" stroke-width="2"><title>MarginMSE int4_g128 Exhaustive: nDCG@10=0.5691, p95=14.90ms, mem=8.07MiB</title></circle>
+  <circle cx="88.9" cy="350.7" r="16.0" fill="#dc2626" fill-opacity="0.92" stroke="#0f172a" stroke-width="2"><title>MarginMSE fp32 stage1_only: nDCG@10=0.5451, p95=0.37ms, mem=60.90MiB</title></circle>
+  <circle cx="137.9" cy="234.4" r="10.6" fill="#0284c7" fill-opacity="0.92" stroke="#0f172a" stroke-width="2"><title>MarginMSE int8_sq band_conservative: nDCG@10=0.5878, p95=2.96ms, mem=15.66MiB</title></circle>
+  <circle cx="90.2" cy="352.5" r="10.6" fill="#0284c7" fill-opacity="0.92" stroke="#0f172a" stroke-width="2"><title>MarginMSE int8_sq stage1_only: nDCG@10=0.5444, p95=0.43ms, mem=15.85MiB</title></circle>
+  <circle cx="292.4" cy="275.2" r="9.1" fill="#059669" fill-opacity="0.92" stroke="#0f172a" stroke-width="2"><title>MarginMSE int4_g64 band_conservative: nDCG@10=0.5728, p95=11.14ms, mem=8.54MiB</title></circle>
+  <circle cx="99.9" cy="347.1" r="9.2" fill="#059669" fill-opacity="0.92" stroke="#0f172a" stroke-width="2"><title>MarginMSE int4_g64 stage1_only: nDCG@10=0.5464, p95=0.95ms, mem=8.73MiB</title></circle>
+  <circle cx="401.6" cy="147.6" r="9.2" fill="#059669" fill-opacity="0.92" stroke="#0f172a" stroke-width="2"><title>ListKL int4_g64 band_balanced: nDCG@10=0.6198, p95=16.93ms, mem=8.73MiB</title></circle>
+  <text x="96.9" y="341.7" font-size="10" font-weight="600" fill="#0f172a">MarginMSE fp32 stage1_only</text>
+  <text x="145.9" y="225.4" font-size="10" font-weight="600" fill="#0f172a">MarginMSE int8_sq band_conservative</text>
+  <text x="409.6" y="138.6" font-size="10" font-weight="600" fill="#0f172a">ListKL int4_g64 band_balanced</text>
+  <rect x="703.0" y="66" width="182" height="246" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="715.0" y="88.0" font-size="12" font-weight="700" fill="#0f172a">Precision Color</text>
+  <circle cx="723.0" cy="106.0" r="5.5" fill="#dc2626" stroke="#0f172a" stroke-width="1"/>
+  <text x="736.0" y="110.0" font-size="11" fill="#334155">FP32 (1.0x)</text>
+  <circle cx="723.0" cy="129.0" r="5.5" fill="#ea580c" stroke="#0f172a" stroke-width="1"/>
+  <text x="736.0" y="133.0" font-size="11" fill="#334155">FP16-sim (~2.0x)</text>
+  <circle cx="723.0" cy="152.0" r="5.5" fill="#2563eb" stroke="#0f172a" stroke-width="1"/>
+  <text x="736.0" y="156.0" font-size="11" fill="#334155">INT8 Per-Channel (~3.9x)</text>
+  <circle cx="723.0" cy="175.0" r="5.5" fill="#0284c7" stroke="#0f172a" stroke-width="1"/>
+  <text x="736.0" y="179.0" font-size="11" fill="#334155">INT8 + SmoothQuant</text>
+  <circle cx="723.0" cy="198.0" r="5.5" fill="#7c3aed" stroke="#0f172a" stroke-width="1"/>
+  <text x="736.0" y="202.0" font-size="11" fill="#334155">INT4 Group-128 (~7.5x)</text>
+  <circle cx="723.0" cy="221.0" r="5.5" fill="#059669" stroke="#0f172a" stroke-width="1"/>
+  <text x="736.0" y="225.0" font-size="11" fill="#334155">INT4 Group-64 (~7.1x)</text>
+  <circle cx="723.0" cy="244.0" r="5.5" fill="#0d9488" stroke="#0f172a" stroke-width="1"/>
+  <text x="736.0" y="248.0" font-size="11" fill="#334155">INT4 Group-32 (~6.4x)</text>
+  <text x="715.0" y="282.0" font-size="10.5" fill="#475569">Bubble area ~ Memory (MiB)</text>
+  <text x="715.0" y="300.0" font-size="10.5" fill="#0f172a">Dark border = 3D Pareto</text>
+</svg>

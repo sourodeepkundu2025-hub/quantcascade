@@ -1,0 +1,20 @@
+{
+  "algorithm": "sha256",
+  "files": {
+    "HYPOTHESIS_LOG.jsonl": "32abda05145372c07f5b32a8a7ffed00027171b4eef99112c3969eb49aeb7919",
+    "baseline_receipt.json": "834a9383faf3f59ae62eb55fac42cc252605e64735823326f7eb8f14793e2d25",
+    "pareto_frontier.csv": "a5d2e9b286685fb5c26a7a71c172fc631d2cc556e2b556f9e4eb5aa9bcd0701d",
+    "pareto_frontier.json": "c11af076c97d9efd7d733a9e2845f115ebe75e93be935fc42c79d3b91b166888",
+    "pareto_nfcorpus.csv": "ff27816044c05034844cdbdb51af1fa7a7b8cdc591d2f00154e42b7e88cb8f84",
+    "pareto_nfcorpus.json": "f601398df0d2b7d34435bd4233f5cb38e4e450d2ff35ccf8d0d052cf840e78e8",
+    "pareto_plot.svg": "2e0806dab79e44d215ff6673adef4ce0c785c35118c2c6ff02b2cd21caae3a96",
+    "pareto_plot_nfcorpus.svg": "70287330858e6c24e3abba52d16a6501b057124c9ca7412d0c893869c6d96fcc",
+    "pareto_plot_scifact.svg": "a2e50870b8320e1159f72853f96f71237d7c5beb7274797cd6f00e51f01ebf02",
+    "pareto_plot_synth.svg": "9e8620879b25f4ceb193c46f790d6dcaf1684817d127003f705778cdef4e4843",
+    "pareto_scifact.csv": "a5d2e9b286685fb5c26a7a71c172fc631d2cc556e2b556f9e4eb5aa9bcd0701d",
+    "pareto_scifact.json": "58ef536deeae440c0da635c43023cc35564dbe0d92650797096878d06d99f7d7",
+    "pareto_synth.csv": "89c71fb87d6be8d6503da3bc8ec53a91cdfa4b3ecf5cb4c0a8dc8643305a973d",
+    "pareto_synth.json": "81d8c362161d3665d97cf8f9f94fd145aeb75b881b9493182a1b3a14ad5a85d2"
+  },
+  "schema_version": "1.0"
+}

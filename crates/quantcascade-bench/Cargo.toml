@@ -1,0 +1,16 @@
+[package]
+name = "quantcascade-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "3D Pareto frontier and hypervolume explorer, 5-rep warm latency harness, paired bootstrap evaluator, Track R/S loaders, and /autoresearch runner"
+
+[dependencies]
+quantcascade-core = { path = "../quantcascade-core" }
+quantcascade-distill = { path = "../quantcascade-distill" }
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
