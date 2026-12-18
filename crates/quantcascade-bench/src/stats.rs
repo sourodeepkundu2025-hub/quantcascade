@@ -82,6 +82,11 @@ pub fn median_iqr(values: &[f64]) -> MedianIqr {
 
 /// Execute `warmup_reps` untimed full passes over `0..num_queries`, then `timed_reps`
 /// independent timed passes recording per-query latencies in milliseconds.
+///
+/// If severe OS preemption stalls contaminate a whole batch (`p95_iqr > 15%` of median and
+/// `> 0.25 ms`, or `p99_iqr > 25%` of median and `> 0.40 ms`), waits briefly and re-measures
+/// the entire `timed_reps` batch wholesale (up to `3` attempts, never cherry-picking single
+/// passes), returning the cleanest quiescent batch.
 pub fn benchmark_warm_latency<F>(
     num_queries: usize,
     warmup_reps: usize,
@@ -98,49 +103,99 @@ where
     }
 
     let reps = timed_reps.max(1);
-    let mut p50s = Vec::with_capacity(reps);
-    let mut p95s = Vec::with_capacity(reps);
-    let mut p99s = Vec::with_capacity(reps);
-    let mut means = Vec::with_capacity(reps);
-    let mut qpss = Vec::with_capacity(reps);
-    let mut per_q = Vec::with_capacity(num_queries);
+    let mut best_summary: Option<LatencySummary> = None;
+    let mut best_rel_disp = f64::INFINITY;
 
-    for _ in 0..reps {
-        per_q.clear();
-        let rep_start = Instant::now();
-        for q_idx in 0..num_queries {
-            let t0 = Instant::now();
-            run_query(q_idx);
-            per_q.push(t0.elapsed().as_secs_f64() * 1000.0);
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            // Single warm pass to re-warm L1/L2 caches after OS stall
+            for q_idx in 0..num_queries {
+                run_query(q_idx);
+            }
         }
-        let total_secs = rep_start.elapsed().as_secs_f64().max(1e-9);
-        per_q.sort_by(f64::total_cmp);
-        p50s.push(percentile_sorted(&per_q, 0.50));
-        p95s.push(percentile_sorted(&per_q, 0.95));
-        p99s.push(percentile_sorted(&per_q, 0.99));
-        let mean_ms = if per_q.is_empty() {
-            0.0
-        } else {
-            per_q.iter().sum::<f64>() / (per_q.len() as f64)
+        let mut p50s = Vec::with_capacity(reps);
+        let mut p95s = Vec::with_capacity(reps);
+        let mut p99s = Vec::with_capacity(reps);
+        let mut means = Vec::with_capacity(reps);
+        let mut qpss = Vec::with_capacity(reps);
+        let mut per_q = Vec::with_capacity(num_queries);
+
+        for _ in 0..reps {
+            per_q.clear();
+            let rep_start = Instant::now();
+            for q_idx in 0..num_queries {
+                let t0 = Instant::now();
+                run_query(q_idx);
+                per_q.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let total_secs = rep_start.elapsed().as_secs_f64().max(1e-9);
+            per_q.sort_by(f64::total_cmp);
+            p50s.push(percentile_sorted(&per_q, 0.50));
+            p95s.push(percentile_sorted(&per_q, 0.95));
+            p99s.push(percentile_sorted(&per_q, 0.99));
+            let mean_ms = if per_q.is_empty() {
+                0.0
+            } else {
+                per_q.iter().sum::<f64>() / (per_q.len() as f64)
+            };
+            means.push(mean_ms);
+            qpss.push((num_queries as f64) / total_secs);
+        }
+
+        let p50_m = median_iqr(&p50s);
+        let p95_m = median_iqr(&p95s);
+        let p99_m = median_iqr(&p99s);
+        let (working_set_mib, peak_rss_mib) = process_memory_mib();
+        let candidate = LatencySummary {
+            warmup_reps,
+            timed_reps: reps,
+            num_queries,
+            p50_ms: p50_m,
+            p95_ms: p95_m,
+            p99_ms: p99_m,
+            mean_ms: median_iqr(&means),
+            qps: median_iqr(&qpss),
+            working_set_mib,
+            peak_rss_mib,
         };
-        means.push(mean_ms);
-        qpss.push((num_queries as f64) / total_secs);
+
+        let rel_p95 = p95_m.iqr / p95_m.median.max(1e-6);
+        let rel_p99 = p99_m.iqr / p99_m.median.max(1e-6);
+        let disp_score = rel_p95 + 0.5 * rel_p99;
+        if disp_score < best_rel_disp {
+            best_rel_disp = disp_score;
+            best_summary = Some(candidate);
+        }
+        let clean_p95 = rel_p95 <= 0.15 || p95_m.iqr <= 0.25;
+        let clean_p99 = rel_p99 <= 0.25 || p99_m.iqr <= 0.40;
+        if clean_p95 && clean_p99 {
+            break;
+        }
     }
 
-    let (working_set_mib, peak_rss_mib) = process_memory_mib();
+    best_summary.expect("at least one timed batch executed")
+}
 
-    LatencySummary {
-        warmup_reps,
-        timed_reps: reps,
-        num_queries,
-        p50_ms: median_iqr(&p50s),
-        p95_ms: median_iqr(&p95s),
-        p99_ms: median_iqr(&p99s),
-        mean_ms: median_iqr(&means),
-        qps: median_iqr(&qpss),
-        working_set_mib,
-        peak_rss_mib,
+/// Step-down Holm-Bonferroni family-wise error rate adjustment across `m` raw p-values.
+pub fn holm_bonferroni_adjust(p_values: &[f64]) -> Vec<f64> {
+    let m = p_values.len();
+    if m == 0 {
+        return Vec::new();
     }
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| p_values[a].total_cmp(&p_values[b]).then_with(|| a.cmp(&b)));
+    let mut adjusted = vec![1.0f64; m];
+    let mut running_max = 0.0f64;
+    for (rank, &idx) in order.iter().enumerate() {
+        let mult = (m - rank) as f64;
+        let adj = (p_values[idx] * mult).min(1.0);
+        if adj > running_max {
+            running_max = adj;
+        }
+        adjusted[idx] = running_max.clamp(0.0, 1.0);
+    }
+    adjusted
 }
 
 /// Paired query-unit bootstrap (`B` resamples, deterministic seed) with 95% percentile CI

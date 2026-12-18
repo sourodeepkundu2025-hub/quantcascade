@@ -171,6 +171,17 @@ impl Fp16Matrix {
         self.data.iter().map(|&h| f16_bits_to_f32(h)).collect()
     }
 
+    /// Zero-allocation dequantization of a single row into `dst` using the bit-exact LUT.
+    #[inline]
+    pub fn dequantize_row_into(&self, row_idx: usize, dst: &mut [f32]) {
+        debug_assert_eq!(dst.len(), self.cols);
+        let lut = fp16_to_f32_lut();
+        let src = &self.data[row_idx * self.cols..(row_idx + 1) * self.cols];
+        for (d, &h) in dst.iter_mut().zip(src.iter()) {
+            *d = lut[usize::from(h)];
+        }
+    }
+
     /// Dot product of row `row_idx` with FP32 vector `x` using bit-exact binary16 LUT.
     #[inline]
     pub fn dot_row_f32(&self, row_idx: usize, x: &[f32]) -> f32 {

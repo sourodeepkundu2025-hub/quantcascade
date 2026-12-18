@@ -123,9 +123,9 @@ impl CascadeRouter {
 
         // Fast-path: pure exhaustive Stage 2 skips redundant Stage 1 overhead completely
         // while preserving exact Stage 2 scores and ordering!
-        let is_exhaustive = self.config.tau_query.is_infinite()
-            && self.config.w_low.is_infinite()
-            && self.config.w_high.is_infinite();
+        let is_exhaustive = self.config.tau_query == f32::INFINITY
+            && self.config.w_low == f32::INFINITY
+            && self.config.w_high == f32::INFINITY;
         if is_exhaustive {
             let s2_scores = self
                 .stage2
@@ -233,12 +233,12 @@ impl CascadeRouter {
         }
 
         // Level 2: Candidate-band selective escalation around rank k
-        let band_lo = if self.config.w_low.is_infinite() {
+        let band_lo = if self.config.w_low == f32::INFINITY {
             f32::NEG_INFINITY
         } else {
             s_k - self.config.w_low * sigma
         };
-        let band_hi = if self.config.w_high.is_infinite() {
+        let band_hi = if self.config.w_high == f32::INFINITY {
             f32::INFINITY
         } else {
             s_k + self.config.w_high * sigma
@@ -317,7 +317,9 @@ impl CascadeRouter {
             let s2_span = (s2_max - s2_min).max(1e-6);
 
             let top_floor = if !band.is_empty() {
-                s1_scores[band[0]]
+                band.iter()
+                    .map(|&i| s1_scores[i])
+                    .fold(f32::NEG_INFINITY, f32::max)
             } else {
                 s_k
             };

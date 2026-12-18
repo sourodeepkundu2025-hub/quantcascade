@@ -277,18 +277,19 @@ impl LocalTokenEncoder {
     }
 
     /// Encode text into a `TokenMatrix` (up to `max_tokens` tokens) with local window context.
-    pub fn encode_text(
-        &self,
+    /// Select up to `max_tokens` tokens using salience-aware pruning:
+    /// preserves leading tokens (`max_tokens / 2`) plus the highest-IDF remaining tail tokens
+    /// restored to their original positional order. Shared identically by [`Self::encode_text`]
+    /// and [`Self::encode_query`] so per-token embeddings and IDF weights are strictly 1-to-1 aligned.
+    pub fn select_salience_tokens(
         text: &str,
         max_tokens: usize,
         idf: Option<&CorpusIdf>,
-    ) -> TokenMatrix {
+    ) -> Vec<String> {
         let mut toks = tokenize(text);
         if toks.is_empty() {
             toks.push("_empty_".to_string());
         }
-        // Keep a salience-aware positional slice when document exceeds max_tokens:
-        // preserve leading tokens (title/opening) plus highest-IDF remaining tokens in original order.
         if toks.len() > max_tokens {
             if let Some(idf_tbl) = idf {
                 let keep_prefix = (max_tokens / 2).min(toks.len());
@@ -308,7 +309,10 @@ impl LocalTokenEncoder {
                 toks.truncate(max_tokens);
             }
         }
+        toks
+    }
 
+    fn encode_selected_tokens(&self, toks: &[String]) -> TokenMatrix {
         let n = toks.len();
         let mut raw = vec![0.0f32; n * self.dim];
         for (i, tok) in toks.iter().enumerate() {
@@ -342,7 +346,18 @@ impl LocalTokenEncoder {
         TokenMatrix::new(n, self.dim, contextual)
     }
 
-    /// Encode a query along with normalized per-token IDF weights (`sum == 1.0`).
+    pub fn encode_text(
+        &self,
+        text: &str,
+        max_tokens: usize,
+        idf: Option<&CorpusIdf>,
+    ) -> TokenMatrix {
+        let toks = Self::select_salience_tokens(text, max_tokens, idf);
+        self.encode_selected_tokens(&toks)
+    }
+
+    /// Encode a query along with normalized per-token IDF weights (`sum == 1.0`),
+    /// strictly aligned 1-to-1 with [`Self::select_salience_tokens`].
     pub fn encode_query(
         &self,
         query_id: impl Into<String>,
@@ -350,20 +365,12 @@ impl LocalTokenEncoder {
         max_tokens: usize,
         idf: Option<&CorpusIdf>,
     ) -> QueryTokens {
-        let mut toks = tokenize(text);
-        if toks.is_empty() {
-            toks.push("_empty_".to_string());
-        }
-        toks.truncate(max_tokens);
-        let tokens = self.encode_text(text, max_tokens, idf);
+        let toks = Self::select_salience_tokens(text, max_tokens, idf);
+        let tokens = self.encode_selected_tokens(&toks);
         let mut weights: Vec<f32> = toks
             .iter()
-            .take(tokens.num_tokens)
             .map(|t| idf.map_or(1.0, |tbl| tbl.idf(t)))
             .collect();
-        while weights.len() < tokens.num_tokens {
-            weights.push(1.0);
-        }
         let sum: f32 = weights.iter().sum();
         if sum > 0.0 {
             for w in &mut weights {
@@ -388,6 +395,49 @@ pub fn l2_normalize(v: &mut [f32]) {
         let inv = norm_sq.sqrt().recip();
         for x in v.iter_mut() {
             *x *= inv;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_query_aligns_idf_weights_with_salience_pruned_tail_tokens() {
+        // Corpus where common0..common11 appear in all 200 docs (low IDF) and rare0..rare2 appear in 1 doc (high IDF)
+        let mut docs = Vec::new();
+        for i in 0..200 {
+            let mut s = String::from(
+                "common0 common1 common2 common3 common4 common5 common6 common7 common8 common9 common10 common11",
+            );
+            if i == 0 {
+                s.push_str(" rarealpha rarebeta raregamma");
+            }
+            docs.push(s);
+        }
+        let idf = CorpusIdf::build(docs.iter().map(String::as_str));
+        let enc = LocalTokenEncoder::new(32, 42);
+
+        // 15 non-stopword tokens (> max_tokens=12): prefix [0..6] + highest-IDF tail must keep rarealpha/beta/gamma at slots [9..12]
+        let qtext = "common0 common1 common2 common3 common4 common5 common6 common7 common8 common9 common10 common11 rarealpha rarebeta raregamma";
+        let selected = LocalTokenEncoder::select_salience_tokens(qtext, 12, Some(&idf));
+        assert_eq!(selected.len(), 12);
+        assert_eq!(&selected[9..12], &["rarealpha", "rarebeta", "raregamma"]);
+
+        let q = enc.encode_query("q_long", qtext, 12, Some(&idf));
+        assert_eq!(q.tokens.num_tokens, 12);
+        assert_eq!(q.idf_weights.len(), 12);
+        // The 3 retained rare tail tokens at slots 9..12 must have strictly higher IDF weights than common tokens 0..9!
+        for i in 9..12 {
+            for j in 0..9 {
+                assert!(
+                    q.idf_weights[i] > q.idf_weights[j] * 3.0,
+                    "expected rare tail slot {i} ({}) >> common slot {j} ({})",
+                    q.idf_weights[i],
+                    q.idf_weights[j]
+                );
+            }
         }
     }
 }

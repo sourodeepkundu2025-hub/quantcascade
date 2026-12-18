@@ -109,6 +109,12 @@ impl Fp32Matrix {
     }
 
     #[inline]
+    pub fn dequantize_row_into(&self, row_idx: usize, dst: &mut [f32]) {
+        debug_assert_eq!(dst.len(), self.cols);
+        dst.copy_from_slice(&self.data[row_idx * self.cols..(row_idx + 1) * self.cols]);
+    }
+
+    #[inline]
     pub fn dot_row(&self, row_idx: usize, x: &[f32]) -> f32 {
         dot_f32(
             &self.data[row_idx * self.cols..(row_idx + 1) * self.cols],
@@ -239,6 +245,17 @@ impl QuantizedMatrix {
         }
     }
 
+    /// Zero-allocation dequantization of row `row_idx` into `dst`.
+    #[inline]
+    pub fn dequantize_row_into(&self, row_idx: usize, dst: &mut [f32]) {
+        match self {
+            Self::Fp32(m) => m.dequantize_row_into(row_idx, dst),
+            Self::Fp16Sim(m) => m.dequantize_row_into(row_idx, dst),
+            Self::Int8(m) => m.dequantize_row_into(row_idx, dst),
+            Self::Int4(m) => m.dequantize_row_into(row_idx, dst),
+        }
+    }
+
     /// Matrix-vector product `out = W * x`.
     pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
         match self {
@@ -249,19 +266,22 @@ impl QuantizedMatrix {
         }
     }
 
-    /// Matrix-vector product reusing a pre-quantized `i8` activation when applicable.
-    /// Falls back to FP32 `x` when SmoothQuant input scaling or FP32/FP16 is active.
-    pub fn matvec_with_cached_i8(&self, x: &[f32], x_q: &[i8], x_scale: f32, out: &mut [f32]) {
+    /// Matrix-vector product strictly from a pre-quantized `i8` activation vector with ZERO
+    /// FP32 input reads. Returns `true` when executed directly, or `false` if this matrix
+    /// requires FP32/FP16/SmoothQuant activation scaling via [`Self::matvec`].
+    pub fn matvec_prequantized_only(&self, x_q: &[i8], x_scale: f32, out: &mut [f32]) -> bool {
         match self {
-            Self::Fp32(m) => m.matvec(x, out),
-            Self::Fp16Sim(m) => m.matvec(x, out),
+            Self::Fp32(_) | Self::Fp16Sim(_) => false,
             Self::Int8(m) => {
                 if m.inv_smooth_scales.is_some() {
-                    m.matvec(x, out);
-                } else if x_scale == 0.0 {
-                    out.fill(0.0);
+                    false
                 } else {
-                    m.matvec_prequantized(x_q, x_scale, out);
+                    if x_scale == 0.0 {
+                        out.fill(0.0);
+                    } else {
+                        m.matvec_prequantized(x_q, x_scale, out);
+                    }
+                    true
                 }
             }
             Self::Int4(m) => {
@@ -270,7 +290,16 @@ impl QuantizedMatrix {
                 } else {
                     m.matvec_prequantized(x_q, x_scale, out);
                 }
+                true
             }
+        }
+    }
+
+    /// Matrix-vector product reusing a pre-quantized `i8` activation when applicable.
+    /// Falls back to FP32 `x` when SmoothQuant input scaling or FP32/FP16 is active.
+    pub fn matvec_with_cached_i8(&self, x: &[f32], x_q: &[i8], x_scale: f32, out: &mut [f32]) {
+        if !self.matvec_prequantized_only(x_q, x_scale, out) {
+            self.matvec(x, out);
         }
     }
 }

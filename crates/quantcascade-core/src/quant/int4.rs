@@ -116,24 +116,35 @@ impl Int4Matrix {
     pub fn dequantize_all(&self) -> Vec<f32> {
         let mut out = vec![0.0f32; self.rows * self.cols];
         for r in 0..self.rows {
-            let src_row = &self.packed[r * self.packed_row_bytes..(r + 1) * self.packed_row_bytes];
-            let dst_row = &mut out[r * self.cols..(r + 1) * self.cols];
-            for g in 0..self.groups_per_row {
-                let s = self.group_scales[r * self.groups_per_row + g];
-                let start = g * self.group_size;
-                let end = (start + self.group_size).min(self.cols);
-                let mut c = start;
-                while c < end {
-                    let (q0, q1) = unpack_i4_pair(src_row[c / 2]);
-                    dst_row[c] = f32::from(q0) * s;
-                    if c + 1 < end {
-                        dst_row[c + 1] = f32::from(q1) * s;
-                    }
-                    c += 2;
-                }
-            }
+            self.dequantize_row_into(r, &mut out[r * self.cols..(r + 1) * self.cols]);
         }
         out
+    }
+
+    /// Zero-allocation nibble unpack & dequantization of row `row_idx` into `dst`.
+    #[inline]
+    pub fn dequantize_row_into(&self, row_idx: usize, dst: &mut [f32]) {
+        debug_assert_eq!(dst.len(), self.cols);
+        let src_row =
+            &self.packed[row_idx * self.packed_row_bytes..(row_idx + 1) * self.packed_row_bytes];
+        for g in 0..self.groups_per_row {
+            let s = self.group_scales[row_idx * self.groups_per_row + g];
+            let start = g * self.group_size;
+            let end = (start + self.group_size).min(self.cols);
+            if s == 0.0 {
+                dst[start..end].fill(0.0);
+                continue;
+            }
+            let mut c = start;
+            while c < end {
+                let (q0, q1) = unpack_i4_pair(src_row[c / 2]);
+                dst[c] = f32::from(q0) * s;
+                if c + 1 < end {
+                    dst[c + 1] = f32::from(q1) * s;
+                }
+                c += 2;
+            }
+        }
     }
 
     /// Fused nibble-unpack integer MAC against a pre-quantized `i8` activation vector.
