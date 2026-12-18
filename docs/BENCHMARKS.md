@@ -1,9 +1,11 @@
 # `quantcascade` — Reproducible Benchmark & `/autoresearch` Report
 
 > **Provenance & Scientific Honesty Charter:**
-> - **Model Backend:** `"deterministic_local"` (pure-Rust deterministic local subword+lexical+context token encoder and learned Rust distillation weights; external neural ONNX cross-encoders are supported via `--features onnx` and stamped `"onnx_neural"`).
-> - **Strict Track Separation:** Track R (`real_public_beir`: official BEIR `scifact` and `nfcorpus` with SHA-256 verified inputs) is strictly separated from Track S (`synthetic_stress`: `quantcascade-synth-hardneg`, `500` held-out eval queries × `100` hard-negative candidates).
-> - **Zero Cherry-Picking:** Every metric below is copied verbatim from [`results/baseline_receipt.json`](../results/baseline_receipt.json), [`results/HYPOTHESIS_LOG.jsonl`](../results/HYPOTHESIS_LOG.jsonl), and [`results/pareto_*.{json,csv}`](../results/pareto_frontier.json). All `PARTIAL` and `NULL_OR_FAIL` outcomes are preserved verbatim.
+> - **Strict Backend & Evidence-Class Separation:**
+>   - **Track R-Neural (`real_public_beir_neural`, `model_backend: "onnx_minilm_l6_v2_teacher"`, v0.2):** Pure-Rust distillation directly against **real `Xenova/ms-marco-MiniLM-L-6-v2` (`onnx/model_quantized.onnx`, `22.07 MiB`)** ONNX cross-encoder teacher logits over `BGE-small-en-v1.5 + BM25 RRF(k=60)` top-100 pools on official BEIR `scifact` and `nfcorpus`, with a strictly disjoint 3-way `train / validation / blind test` split (`192 / 48 / 300` or `323`) so `H3-v2` hardware-aware cascade auto-selection never peeks at blind test metrics.
+>   - **Track R (`real_public_beir`, `model_backend: "deterministic_local"`, v0.1):** Self-contained pure-Rust local subword+lexical+context encoder and reference teacher on official BEIR `scifact` and `nfcorpus`.
+>   - **Track S (`synthetic_stress`, `model_backend: "deterministic_local"`, v0.1):** `quantcascade-synth-hardneg` (`500` held-out eval queries × `100` hard-negative candidates).
+> - **Zero Cherry-Picking:** Every metric below is copied verbatim from raw JSON receipts in [`results/neural_baseline_receipt.json`](../results/neural_baseline_receipt.json), [`results/baseline_receipt.json`](../results/baseline_receipt.json), [`results/HYPOTHESIS_LOG.jsonl`](../results/HYPOTHESIS_LOG.jsonl), and [`results/pareto_*.json`](../results/pareto_neural_nfcorpus.json). All `PARTIAL` and `NULL_OR_FAIL` outcomes are preserved verbatim.
 
 ---
 
@@ -18,11 +20,80 @@
 | **Latency Protocol** | 1 full untimed warmup pass + **5 independent timed repetitions** (single-threaded per-query timing); median ± IQR (`Q3 - Q1`) reported |
 | **Significance Protocol** | Paired query bootstrap (`B = 2,000`, seed `42`), 95% percentile CI, two-sided paired sign-flip randomization $p$-value |
 | **Model Architecture** | `token_dim = 128`, `proj_dim = 64`, `num_heads = 4` (`d_h = 16`), `mlp_hidden1 = 256`, `mlp_hidden2 = 128`, `max_query_tokens = 12`, `max_doc_tokens = 24`, `plaid_centroids = 64` |
-| **Distillation Schedule** | `12` epochs, batch size `8`, deterministic AdamW (`lr = 4e-3 -> 2e-4` cosine, `wd = 1e-4`, grad clip `2.0`), seed `42` |
+| **Distillation Schedule** | v0.1: `12` epochs; v0.2 Track R-Neural: `14` epochs; batch size `8`, deterministic AdamW (`lr = 4e-3 -> 2e-4` cosine, `wd = 1e-4`, grad clip `2.0`), seed `42` |
 
 ---
 
-## 2. Frozen Baseline Receipts (`B0`: BCE FP32 Exhaustive Stage 2)
+## 1A. Track R-Neural (`v0.2`): Real ONNX `ms-marco-MiniLM-L-6-v2` Distillation & Hardware-Aware Cascade (`H1..H5`)
+
+All Track R-Neural artifacts live in [`results/neural_baseline_receipt.json`](../results/neural_baseline_receipt.json), [`results/pareto_neural_nfcorpus.{json,csv,svg}`](../results/pareto_neural_nfcorpus.json), [`results/pareto_neural_scifact.{json,csv,svg}`](../results/pareto_neural_scifact.json), and [`results/HYPOTHESIS_LOG.jsonl`](../results/HYPOTHESIS_LOG.jsonl) (lines 13–22).
+
+### 1A.1 Frozen Track R-Neural Baseline Receipts (`B0` vs. Stage 0 & Real ONNX Teacher Ceiling)
+
+| Dataset | Split (`Train / Val / Test`) | Stage 0 BM25 `nDCG@10` | Stage 0 BGE-small `nDCG@10` | Stage 0 RRF `nDCG@10` | Real ONNX MiniLM-L-6-v2 Teacher (`nDCG@10` / Size / Latency) | Frozen `B0` BCE FP32 (`nDCG@10` / Recovery / `p50` / `p95` / Mem) | Peak RSS (MiB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`beir-nfcorpus-neural`** (`3,633` docs) | `192 / 48 / 323` | `0.3094` | `0.3454` | `0.3539` | **`0.3518`** / `22.07 MiB` / `1,398.40 ms/q`* | `0.2255` (`64.08%`) / `3.85 ± 0.24 ms` / `6.23 ± 0.35 ms` / `42.80 MiB` (`0.314` model) | `291.63` |
+| **`beir-scifact-neural`** (`5,183` docs) | `192 / 48 / 300` | `0.6605` | `0.7107` | `0.7159` | **`0.6741`** / `22.07 MiB` / *(reused export)* | `0.6690` (`99.24%`) / `5.08 ± 0.16 ms` / `7.56 ± 1.13 ms` / `60.51 MiB` (`0.314` model) | `290.65` |
+
+*\*NFCorpus ONNX teacher latency (`1,398.40 ms/query`) is measured wall-clock amortized over `563` queries (`56,300` pairs at `72.9 pairs/s` across `4` ONNX Runtime CPU workers × `4` intra-op threads on the identical Ryzen 7 5700U host). Verified teacher JSONL SHA-256 digests: `minilm_ce_nfcorpus_top100.jsonl = 0f25830d6818ddfd...`, `minilm_ce_scifact_top100.jsonl = a8e5ae20e184c4ac...`.*
+
+### 1A.2 Track R-Neural Hypothesis Ledger (`H1..H5`, Verbatim from `HYPOTHESIS_LOG.jsonl`)
+
+| Dataset | `H1` Quantization | `H2` MarginMSE vs. BCE (`FP32`) | `H3-v2` Validation-Locked Auto-Selector (`48` Val Queries, Zero Test Peeking) | `H4` 3D Hypervolume (`Joint` vs. `FP32` / `INT8-NoCasc`) | `H5` Real MiniLM-L-6-v2 Distillation & Teacher-Margin Correlation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`beir-nfcorpus-neural`** | **`PARTIAL`**: INT8+SQ **`99.94%`** ret (`0.3236`, `3.88×` RAM, `0.99×` p95); INT4-g64 **`-0.0033` drop** (`0.3272`, **`7.11×` RAM**, `0.19×` p95) | **`PASS`**: **`0.3238`** vs `0.2255` (**`+0.0984`**, CI `[+0.0753, +0.1217]`, **`p = 0.0005`**); `ListKL = 0.3393`, `Hinge = 0.1939` | **`PASS`**: Locked `H34_marginmse_int8_sq_stage1_only` (`val ret = 107.51%`, `val p95 = 0.11 ms` / `41.86×`) -> blind test **`0.3372` (`104.13%` ret)**, **`p95 = 0.16 ms` (`33.12×`)**, `p99 = 0.03×`, `10,500.8 QPS` | **`PASS`**: **`0.2939`** vs `0.0381` (**`+0.2558`**) / `0.2156` (**`+0.0783`**); Full **`0.2961`** (`9/26` frontier) | **`PASS`**: Best student `H2_kl_fp32_exhaustive` = **`0.3393` (`96.42%` recovery)**, `Δ vs BCE = +0.1138` (`CI [+0.0908, +0.1386]`, **`p = 0.0005`**); Pearson `r`: **`ListKL 0.497`**, **`MarginMSE 0.438`** vs `BCE 0.187` (Spearman `ρ`: `0.385` / `0.347` vs `0.138`); Validation-locked active cascade **`H4_kl_int8_sq_band_aggressive`**: **`0.3383` (`96.14%` teacher, `99.70%` ret)**, **`p50 = 0.63 ms` (`2,232.8×` faster than ONNX teacher)**, **`p95 = 0.91 ms` (`5.62×` vs FP32)**, **`261.3×` smaller model weights** |
+| **`beir-scifact-neural`** | **`PARTIAL`**: INT8+SQ **`100.19%`** ret (`0.6127`, `3.88×` RAM, `0.89×` p95); INT4-g64 `+0.0012` drop (`0.6103`, **`7.11×` RAM**, `0.25×` p95) | **`NULL_OR_FAIL`**: `0.6115` vs `0.6690` (`-0.0575`, CI `[-0.0917, -0.0228]`, `p = 0.0015`); `ListKL = 0.6771`, `Hinge = 0.6735` | **`PASS`**: Locked `H34_marginmse_fp32_stage1_only` (`val ret = 112.14%`, `val p95 = 0.27 ms` / `23.84×`) -> blind test **`0.7014` (`114.71%` ret)**, **`p95 = 0.35 ms` (`18.82×`)**, `p99 = 0.05×` | **`PASS`**: **`0.6100`** vs `0.0717` (**`+0.5383`**) / `0.4112` (**`+0.1988`**); Full **`0.6122`** (`4/26` frontier) | **`PARTIAL`**: Best student `H2_kl_fp32_exhaustive` = **`0.6771` (`100.45%` recovery)**, `Δ vs BCE = +0.0081` (`CI [-0.0228, +0.0400]`, `p = 0.6332`); Pearson `r`: **`ListKL 0.483`** vs `BCE 0.422` (`MarginMSE 0.376`; Spearman `ρ`: `0.390` vs `0.281`); Validation-locked active cascade **`H4_kl_int8_sq_band_aggressive`**: **`0.6837` (`101.43%` teacher, `100.98%` ret)**, **`p50 = 0.86 ms`**, **`p95 = 1.30 ms` (`4.86×` vs FP32)**, **`261.3×` smaller model weights** |
+
+### 1A.3 Track R-Neural Detailed 3D Pareto Tables
+
+#### BEIR `nfcorpus` — Track R-Neural (`323` official test queries × `100` BGE+BM25 RRF candidates)
+
+![BEIR NFCorpus Track R-Neural 3D Pareto Plot](../results/pareto_neural_nfcorpus.svg)
+
+| Config ID | Loss | Precision | Cascade | `nDCG@10` | Teacher Rec. | `MRR@10` | `p50 ± IQR` (ms) | `p95 ± IQR` (ms) | `QPS` | Mem (MiB) | Avg S2 Docs | 3D Pareto |
+| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| *Real ONNX MiniLM-L-6-v2* | *teacher* | *onnx int8* | *exhaustive* | *`0.3518`* | *`100.00%`* | *`0.5654`* | *`1,398.40`** | — | *`0.7`** | *`22.07` (model)* | *`100.0`* | *ceiling* |
+| `B0_bce_fp32_exhaustive` | `bce` | `fp32` | `exhaustive_s2` | `0.2255` | `64.08%` | `0.3920` | `3.85 ± 0.24` | `6.23 ± 0.35` | `234.9` | `42.80` | `100.0` | no |
+| `H2_hinge_fp32_exhaustive` | `pairwise_hinge` | `fp32` | `exhaustive_s2` | `0.1939` | `55.11%` | `0.3384` | `3.53 ± 0.04` | `4.90 ± 0.17` | `273.5` | `42.80` | `100.0` | no |
+| `H2_marginmse_fp32_exhaustive` | `margin_mse` | `fp32` | `exhaustive_s2` | `0.3238` | `92.04%` | `0.5297` | `3.60 ± 0.28` | `5.25 ± 0.50` | `265.2` | `42.80` | `100.0` | no |
+| `H2_kl_fp32_exhaustive` | `listwise_kl` | `fp32` | `exhaustive_s2` | **`0.3393`** | **`96.42%`** | **`0.5538`** | `3.53 ± 0.10` | `5.11 ± 0.44` | `270.7` | `42.80` | `100.0` | **YES** |
+| `H1_marginmse_int8_exhaustive` | `margin_mse` | `int8` | `exhaustive_s2` | `0.3239` | `92.07%` | `0.5298` | `3.61 ± 0.71` | `4.89 ± 0.91` | `268.1` | `11.04` | `100.0` | no |
+| `H1_marginmse_int8_sq_exhaustive` | `margin_mse` | `int8_sq` | `exhaustive_s2` | `0.3236` | `91.98%` | `0.5291` | `3.76 ± 0.20` | `5.30 ± 0.16` | `247.2` | `11.04` | `100.0` | no |
+| `H1_marginmse_int4_g128_exhaustive` | `margin_mse` | `int4_g128` | `exhaustive_s2` | `0.3281` | `93.26%` | `0.5378` | `10.67 ± 1.48` | `15.15 ± 103.70` | `83.3` | **`5.69`** | `100.0` | **YES** |
+| `H1_marginmse_int4_g64_exhaustive` | `margin_mse` | `int4_g64` | `exhaustive_s2` | `0.3272` | `92.99%` | `0.5341` | `20.60 ± 0.61` | `27.53 ± 188.26` | `46.0` | `6.02` | `100.0` | no |
+| `H4_kl_int8_sq_band_conservative` | `listwise_kl` | `int8_sq` | `band_conservative` | `0.3383` | `96.14%` | `0.5507` | `1.13 ± 0.01` | `2.09 ± 0.14` | `812.2` | `11.04` | `27.2` | **YES** |
+| `H4_kl_int8_sq_band_aggressive` | `listwise_kl` | `int8_sq` | `band_aggressive` | **`0.3383`** | **`96.14%`** | `0.5457` | **`0.63 ± 0.04`** | **`0.91 ± 0.09`** | **`1,563.6`** | `11.19` | `12.9` | **YES** |
+| `H4_kl_int4_g64_band_balanced` | `listwise_kl` | `int4_g64` | `band_balanced` | `0.3375` | `95.91%` | `0.5439` | `3.57 ± 0.05` | `6.01 ± 0.02` | `265.9` | `6.17` | `17.9` | **YES** |
+| `H34_marginmse_int4_g64_band_aggressive` | `margin_mse` | `int4_g64` | `band_aggressive` | `0.3354` | `95.32%` | `0.5393` | `2.93 ± 0.10` | `4.55 ± 0.59` | `325.7` | `6.17` | `12.9` | **YES** |
+| `H34_marginmse_int8_sq_stage1_only` | `margin_mse` | `int8_sq` | `stage1_only` | `0.3372` | `95.84%` | `0.5456` | **`0.09 ± 0.01`** | **`0.16 ± 0.03`** | **`10,500.8`** | `11.19` | `0.0` | **YES** |
+| `H34_marginmse_int4_g64_stage1_only` | `margin_mse` | `int4_g64` | `stage1_only` | `0.3352` | `95.27%` | `0.5400` | `0.14 ± 0.00` | `0.34 ± 0.03` | `5,974.0` | `6.17` | `0.0` | **YES** |
+
+*(Full 26-row table in [`results/pareto_neural_nfcorpus.csv`](../results/pareto_neural_nfcorpus.csv).)*
+
+#### BEIR `scifact` — Track R-Neural (`300` official test queries × `100` BGE+BM25 RRF candidates)
+
+![BEIR SciFact Track R-Neural 3D Pareto Plot](../results/pareto_neural_scifact.svg)
+
+| Config ID | Loss | Precision | Cascade | `nDCG@10` | Teacher Rec. | `MRR@10` | `p50 ± IQR` (ms) | `p95 ± IQR` (ms) | `QPS` | Mem (MiB) | Avg S2 Docs | 3D Pareto |
+| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| *Real ONNX MiniLM-L-6-v2* | *teacher* | *onnx int8* | *exhaustive* | *`0.6741`* | *`100.00%`* | *`0.6385`* | — | — | — | *`22.07` (model)* | *`100.0`* | *ceiling* |
+| `B0_bce_fp32_exhaustive` | `bce` | `fp32` | `exhaustive_s2` | `0.6690` | `99.24%` | `0.6374` | `5.08 ± 0.16` | `7.56 ± 1.13` | `189.6` | `60.51` | `100.0` | no |
+| `H2_hinge_fp32_exhaustive` | `pairwise_hinge` | `fp32` | `exhaustive_s2` | `0.6735` | `99.91%` | `0.6303` | `5.50 ± 0.22` | `8.46 ± 1.23` | `164.7` | `60.51` | `100.0` | no |
+| `H2_kl_fp32_exhaustive` | `listwise_kl` | `fp32` | `exhaustive_s2` | `0.6771` | `100.45%` | `0.6308` | `4.93 ± 0.06` | `6.34 ± 0.10` | `200.7` | `60.51` | `100.0` | no |
+| `H2_marginmse_fp32_exhaustive` | `margin_mse` | `fp32` | `exhaustive_s2` | `0.6115` | `90.72%` | `0.5610` | `5.02 ± 0.05` | `6.68 ± 0.30` | `197.4` | `60.51` | `100.0` | no |
+| `H1_marginmse_int8_sq_exhaustive` | `margin_mse` | `int8_sq` | `exhaustive_s2` | `0.6127` | `90.89%` | `0.5626` | `5.49 ± 0.25` | `7.52 ± 0.75` | `177.1` | `15.60` | `100.0` | no |
+| `H1_marginmse_int4_g128_exhaustive` | `margin_mse` | `int4_g128` | `exhaustive_s2` | `0.6065` | `89.97%` | `0.5542` | `11.67 ± 0.03` | `14.36 ± 0.57` | `84.5` | **`8.04`** | `100.0` | **YES** |
+| `H4_kl_int8_sq_band_conservative` | `listwise_kl` | `int8_sq` | `band_conservative` | `0.6789` | `100.72%` | `0.6307` | `1.52 ± 0.01` | `2.38 ± 0.01` | `627.8` | `15.60` | `24.7` | no |
+| `H4_kl_int8_sq_band_aggressive` | `listwise_kl` | `int8_sq` | `band_aggressive` | `0.6837` | `101.43%` | `0.6356` | **`0.86 ± 0.01`** | **`1.30 ± 0.09`** | **`1,123.9`** | `15.80` | `12.5` | no |
+| `H4_kl_int4_g64_band_balanced` | `listwise_kl` | `int4_g64` | `band_balanced` | `0.6854` | `101.68%` | `0.6362` | `4.02 ± 0.03` | `5.43 ± 0.22` | `244.3` | `8.70` | `16.4` | no |
+| `H34_marginmse_int8_sq_stage1_only` | `margin_mse` | `int8_sq` | `stage1_only` | `0.7014` | `104.06%` | `0.6597` | **`0.21 ± 0.00`** | **`0.28 ± 0.00`** | **`4,784.4`** | `15.80` | `0.0` | **YES** |
+| `H34_marginmse_int4_g64_stage1_only` | `margin_mse` | `int4_g64` | `stage1_only` | **`0.7029`** | **`104.28%`** | **`0.6606`** | `0.48 ± 0.00` | `0.69 ± 0.04` | `2,056.4` | `8.70` | `0.0` | **YES** |
+
+*(Full 26-row table in [`results/pareto_neural_scifact.csv`](../results/pareto_neural_scifact.csv).)*
+
+---
+
+## 2. Frozen Baseline Receipts (`v0.1` Local & Stress Tracks, `B0`: BCE FP32 Exhaustive Stage 2)
 
 | Dataset | Track | Corpus | Train / Eval Queries | Stage 0 BM25+ `nDCG@10` | Ref Teacher `nDCG@10` | `B0` `nDCG@10` | `B0` `p50 ± IQR` (ms) | `B0` `p95 ± IQR` (ms) | `B0` Resident Footprint (MiB) | B0-Phase Process Peak RSS (MiB) | `B0` `.qcr` `logical_hash` (prefix) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -98,7 +169,7 @@ Verbatim summary from [`results/HYPOTHESIS_LOG.jsonl`](../results/HYPOTHESIS_LOG
 | `H1_marginmse_int8_sq_exhaustive` | `margin_mse` | `int8_sq` | `exhaustive_s2` | `0.5813` | `0.5402` | `0.7279` | `5.58 ± 0.09` | `7.28 ± 0.26` | `177.3` | `15.66` | `99.8` | no |
 | `H1_marginmse_int4_g128_exhaustive` | `margin_mse` | `int4_g128` | `exhaustive_s2` | `0.5691` | `0.5243` | `0.7246` | `12.15 ± 0.05` | `14.90 ± 0.28` | `81.8` | `8.07` | `99.8` | **YES** |
 | `H1_marginmse_int4_g64_exhaustive` | `margin_mse` | `int4_g64` | `exhaustive_s2` | `0.5649` | `0.5171` | `0.7312` | `22.19 ± 0.23` | `25.77 ± 1.32` | `44.7` | `8.54` | `99.8` | no |
-| `H1_marginmse_int4_g32_exhaustive` | `margin_mse` | `int4_g32` | `exhaustive_s2` | `0.5705` | `0.5259` | `0.7279` | `23.55 ± 0.13` | `29.57 ± 2.27` | `41.8` | `9.49` | `99.8` | no |
+| `H1_marginmse_int4_g32_exhaustive` | `margin_mse` | `int4_g32` | `exhaustive_s2` | `0.5705` | `0.5259` | `0.7279` | `23.55 ± 0.13` | `29.57 ± 2.27` | `41.7` | `9.49` | `99.8` | no |
 | `H34_marginmse_int8_sq_band_conservative` | `margin_mse` | `int8_sq` | `band_conservative` | **`0.5878`** | `0.5455` | `0.7410` | **`1.80 ± 0.02`** | **`2.96 ± 0.15`** | **`525.7`** | `15.66` | `27.9` | **YES** |
 | `H34_marginmse_int4_g64_band_conservative` | `margin_mse` | `int4_g64` | `band_conservative` | `0.5728` | `0.5296` | `0.7263` | `6.84 ± 0.04` | `11.14 ± 0.07` | `140.1` | `8.54` | `28.0` | **YES** |
 | `H4_kl_int4_g64_band_balanced` | `listwise_kl` | `int4_g64` | `band_balanced` | **`0.6198`** | **`0.5758`** | **`0.7784`** | `14.77 ± 0.09` | `16.93 ± 0.30` | `68.4` | **`8.73`** | `62.6` | **YES** |
@@ -123,7 +194,7 @@ Verbatim summary from [`results/HYPOTHESIS_LOG.jsonl`](../results/HYPOTHESIS_LOG
 | `H34_marginmse_int4_g64_band_conservative` | `margin_mse` | `int4_g64` | `band_conservative` | `0.2597` | `0.4580` | `0.1191` | `4.45 ± 0.07` | `14.10 ± 0.40` | `193.5` | `6.02` | `23.7` | **YES** |
 | `H34_marginmse_int8_sq_stage1_only` | `margin_mse` | `int8_sq` | `stage1_only` | `0.2854` | `0.4843` | `0.1281` | **`0.08 ± 0.01`** | **`0.20 ± 0.02`** | **`12,156.2`** | `11.19` | `0.0` | **YES** |
 | `H34_marginmse_int4_g64_stage1_only` | `margin_mse` | `int4_g64` | `stage1_only` | `0.2851` | `0.4888` | `0.1288` | `0.15 ± 0.01` | `0.38 ± 0.02` | `6,315.1` | `6.17` | `0.0` | **YES** |
-| `H34_marginmse_int4_g32_stage1_only` | `margin_mse` | `int4_g32` | `stage1_only` | `0.2852` | `0.4853` | `0.1278` | `0.18 ± 0.01` | `0.50 ± 0.01` | `4,867.5` | `6.84` | `0.0` | **YES** |
+| `H34_marginmse_int4_g32_stage1_only` | `margin_mse` | `int4_g32` | `stage1_only` | `0.2852` | `0.4853` | `0.1278` | `0.18 ± 0.01` | `0.49 ± 0.01` | `4,867.5` | `6.84` | `0.0` | **YES** |
 | `H34_marginmse_fp32_stage1_only` | `margin_mse` | `fp32` | `stage1_only` | **`0.2861`** | **`0.4886`** | `0.1282` | `0.12 ± 0.01` | `0.23 ± 0.02` | `9,173.8` | `42.96` | `0.0` | **YES** |
 
 *(Full 24-row table in [`results/pareto_nfcorpus.csv`](../results/pareto_nfcorpus.csv).)*
@@ -153,14 +224,21 @@ Verbatim summary from [`results/HYPOTHESIS_LOG.jsonl`](../results/HYPOTHESIS_LOG
 
 ## 5. Verification & Integrity Manifest (`results/SHA256SUMS.json`)
 
-Every committed artifact under `results/` is SHA-256 hashed in [`results/SHA256SUMS.json`](../results/SHA256SUMS.json):
+Every committed artifact under `results/` (`21` files total across v0.1 Track R/S + v0.2 Track R-Neural) is SHA-256 hashed in [`results/SHA256SUMS.json`](../results/SHA256SUMS.json):
 
 | File | SHA-256 Digest |
 | :--- | :--- |
-| `HYPOTHESIS_LOG.jsonl` | `32abda05145372c07f5b32a8a7ffed00027171b4eef99112c3969eb49aeb7919` |
+| `HYPOTHESIS_LOG.jsonl` | `2dd2832409d499fd67348d5ee49be72267b2084156e0d4c4ec8a0d1a05ef78da` |
 | `baseline_receipt.json` | `834a9383faf3f59ae62eb55fac42cc252605e64735823326f7eb8f14793e2d25` |
+| `neural_baseline_receipt.json` | `d991cfd80f609700fbae94b1935cf71f9d0fc683909660c4cf535eb3a3508153` |
 | `pareto_frontier.csv` | `a5d2e9b286685fb5c26a7a71c172fc631d2cc556e2b556f9e4eb5aa9bcd0701d` |
 | `pareto_frontier.json` | `c11af076c97d9efd7d733a9e2845f115ebe75e93be935fc42c79d3b91b166888` |
+| `pareto_neural_nfcorpus.csv` | `e75a83c36f79432867f81eceba81570fec947da9692dc809c4c859b57b41f846` |
+| `pareto_neural_nfcorpus.json` | `afa2b1b340bd18427a3cd1fd7547896422a8c6d9a1f1e274ac0645a3a3aecc19` |
+| `pareto_neural_nfcorpus.svg` | `97087dc3aae723285db310f1f1e88bf18ffcdb98c05d7bf063ae1b24e12c21a9` |
+| `pareto_neural_scifact.csv` | `438d312336b70beb20ff137dc6a60e18aa193d32ba42b70f244d9ee034bdf593` |
+| `pareto_neural_scifact.json` | `ea83a433f7c0299ad74307ac426293c5a6995215a090be95e3dec8ab61ac49fb` |
+| `pareto_neural_scifact.svg` | `7429d9c2fd21fc03b40eefcb00e46cf1541f236727922a522608ac77a8b8d8d9` |
 | `pareto_nfcorpus.csv` | `ff27816044c05034844cdbdb51af1fa7a7b8cdc591d2f00154e42b7e88cb8f84` |
 | `pareto_nfcorpus.json` | `f601398df0d2b7d34435bd4233f5cb38e4e450d2ff35ccf8d0d052cf840e78e8` |
 | `pareto_plot.svg` | `2e0806dab79e44d215ff6673adef4ce0c785c35118c2c6ff02b2cd21caae3a96` |
@@ -179,4 +257,4 @@ Every committed artifact under `results/` is SHA-256 hashed in [`results/SHA256S
 - `cargo fmt --all -- --check`: **PASS**
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (`0` warnings)
 - `cargo clippy -p quantcascade-core --features onnx --all-targets -- -D warnings`: **PASS** (`0` warnings)
-- `cargo test --workspace`: **12/12 PASS** (`quant_error_bounds` [3], `distill_convergence` [3], `cascade_monotonicity` [1], `dual_build_determinism` [1], `quantcascade-core` [3], `quantcascade-distill` [1]) — **13/13 total** including `--features onnx` test `parses_valid_onnx_ir_version_and_rejects_garbage`.
+- `cargo test --workspace`: **15/15 PASS** (`quant_error_bounds` [3], `distill_convergence` [3], `pareto_cascade_selector` [3], `cascade_monotonicity` [1], `dual_build_determinism` [1], `quantcascade-core` [3], `quantcascade-distill` [1]) — **16/16 unique tests PASS** including `--features onnx` test `parses_valid_onnx_ir_version_and_rejects_garbage`.

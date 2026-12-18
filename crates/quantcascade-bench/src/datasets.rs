@@ -17,11 +17,12 @@ use quantcascade_core::types::{CandidateDoc, ModelConfig, QueryTokens, TokenMatr
 use quantcascade_core::{QuantCascadeError, Result};
 use quantcascade_distill::trainer::DistillPool;
 
-/// Explicit Track R vs Track S provenance tag (never conflated!).
+/// Explicit Track R / Track R-Neural vs Track S provenance tag (never conflated!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DatasetTrack {
     RealPublicBeir,
+    RealPublicBeirNeural,
     SyntheticStress,
 }
 
@@ -29,6 +30,7 @@ impl DatasetTrack {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::RealPublicBeir => "real_public_beir",
+            Self::RealPublicBeirNeural => "real_public_beir_neural",
             Self::SyntheticStress => "synthetic_stress",
         }
     }
@@ -44,10 +46,27 @@ pub struct RerankDataset {
     /// Shared corpus FP32 token matrices indexed by `CandidateDoc::bank_index`.
     pub bank_tokens: Vec<TokenMatrix>,
     pub train_pools: Vec<DistillPool>,
+    /// Optional strictly disjoint held-out validation split (full candidate pools) for
+    /// leakage-free hardware-aware cascade auto-selection (`H3-v2`).
+    pub val_queries: Vec<QueryTokens>,
+    pub val_candidates: Vec<Vec<CandidateDoc>>,
+    pub val_qrels: Vec<HashMap<String, f32>>,
     pub eval_queries: Vec<QueryTokens>,
     pub eval_candidates: Vec<Vec<CandidateDoc>>,
     pub eval_qrels: Vec<HashMap<String, f32>>,
     pub eval_teacher_scores: Vec<Vec<f32>>,
+    /// Optional explicit Stage 0 pure BM25 nDCG@10 (when candidate pool order is RRF instead of BM25).
+    pub stage0_bm25_override_ndcg10: Option<f64>,
+    /// Optional Stage 0 standalone dense neural nDCG@10 (e.g. BGE-small-en-v1.5 in Track R-Neural).
+    pub stage0_dense_ndcg10: Option<f64>,
+    /// Optional Stage 0 hybrid RRF nDCG@10 (e.g. BM25 + BGE-small RRF in Track R-Neural).
+    pub stage0_rrf_ndcg10: Option<f64>,
+    /// Optional external neural teacher identifier (e.g. `Xenova/ms-marco-MiniLM-L-6-v2`).
+    pub teacher_model_name: Option<String>,
+    /// Optional measured CPU latency (ms/query over top-100 pool) of the external ONNX teacher.
+    pub teacher_latency_ms_per_query: Option<f64>,
+    /// Optional quantized ONNX model footprint (MiB) of the external neural teacher.
+    pub teacher_model_size_mib: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -806,6 +825,7 @@ pub fn load_beir_rerank_dataset(
                 doc_id: docs[cidx].0.clone(),
                 stage0_rank: rank,
                 stage0_score: s0,
+                stage0_dense_score: None,
                 tokens: Arc::clone(&bank_arcs[bidx]),
                 bank_index: Some(bidx),
             });
@@ -863,6 +883,7 @@ pub fn load_beir_rerank_dataset(
                 doc_id: docs[cidx].0.clone(),
                 stage0_rank: rank,
                 stage0_score: s0,
+                stage0_dense_score: None,
                 tokens: Arc::clone(&bank_arcs[bidx]),
                 bank_index: Some(bidx),
             });
@@ -880,11 +901,517 @@ pub fn load_beir_rerank_dataset(
         corpus_size: docs.len(),
         bank_tokens,
         train_pools,
+        val_queries: Vec::new(),
+        val_candidates: Vec::new(),
+        val_qrels: Vec::new(),
         eval_queries,
         eval_candidates,
         eval_qrels,
         eval_teacher_scores,
+        stage0_bm25_override_ndcg10: None,
+        stage0_dense_ndcg10: None,
+        stage0_rrf_ndcg10: None,
+        teacher_model_name: None,
+        teacher_latency_ms_per_query: None,
+        teacher_model_size_mib: None,
     })
+}
+
+#[derive(Deserialize)]
+struct NeuralTeacherCandRow {
+    doc_id: String,
+    teacher_logit: f32,
+    #[serde(default)]
+    rel: f32,
+    #[serde(default)]
+    bm25_score: f32,
+    #[serde(default)]
+    bge_score: f32,
+    #[serde(default)]
+    rrf_score: f32,
+}
+
+#[derive(Deserialize)]
+struct NeuralTeacherPoolRow {
+    query_id: String,
+    split: String,
+    candidates: Vec<NeuralTeacherCandRow>,
+}
+
+/// Normalize a per-query slice of raw scores to zero-mean, unit-variance z-scores.
+fn z_normalize(xs: &[f32]) -> Vec<f32> {
+    if xs.is_empty() {
+        return Vec::new();
+    }
+    let n = xs.len() as f32;
+    let mean = xs.iter().copied().sum::<f32>() / n;
+    let var = xs
+        .iter()
+        .map(|&v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f32>()
+        / n;
+    let std = var.sqrt().max(1e-5);
+    xs.iter()
+        .map(|&v| ((v - mean) / std).clamp(-4.0, 4.0))
+        .collect()
+}
+
+/// Load a **Track R-Neural** BEIR dataset paired with real ONNX cross-encoder teacher logits
+/// (`minilm_ce_{name}_top100.jsonl`, e.g., `Xenova/ms-marco-MiniLM-L-6-v2` over BGE-small + BM25 RRF
+/// top-100 candidate pools).
+///
+/// Strictly separates `split == "train"` (for distillation) from `split == "test"` (blind eval).
+pub fn load_beir_neural_teacher_dataset(
+    name: &str,
+    beir_dir: &Path,
+    teacher_jsonl_path: &Path,
+    teacher_model_name: &str,
+    model_cfg: &ModelConfig,
+    max_train_queries: usize,
+    seed: u64,
+) -> Result<RerankDataset> {
+    let corpus_path = beir_dir.join("corpus.jsonl");
+    let queries_path = beir_dir.join("queries.jsonl");
+    let test_qrels_path = beir_dir.join("qrels").join("test.tsv");
+
+    for p in [
+        &corpus_path,
+        &queries_path,
+        &test_qrels_path,
+        teacher_jsonl_path,
+    ] {
+        if !p.exists() {
+            return Err(QuantCascadeError::Io(format!(
+                "missing required Track R-Neural file: {}",
+                p.display()
+            )));
+        }
+    }
+
+    let mut source_hashes = BTreeMap::new();
+    let corpus_raw = fs::read(&corpus_path)?;
+    source_hashes.insert("corpus.jsonl".to_string(), sha256_hex(&corpus_raw));
+    let queries_raw = fs::read(&queries_path)?;
+    source_hashes.insert("queries.jsonl".to_string(), sha256_hex(&queries_raw));
+    let test_qrels_raw = fs::read(&test_qrels_path)?;
+    source_hashes.insert("qrels/test.tsv".to_string(), sha256_hex(&test_qrels_raw));
+    let teacher_raw = fs::read(teacher_jsonl_path)?;
+    let teacher_fname = teacher_jsonl_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("teacher_top100.jsonl")
+        .to_string();
+    source_hashes.insert(teacher_fname, sha256_hex(&teacher_raw));
+
+    // Parse BEIR corpus & queries
+    let corpus_str = String::from_utf8(corpus_raw)
+        .map_err(|e| QuantCascadeError::Io(format!("corpus UTF-8 error: {e}")))?;
+    let mut doc_texts: HashMap<String, String> = HashMap::new();
+    let mut all_doc_texts_for_idf: Vec<String> = Vec::new();
+    for line in corpus_str.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: BeirDocRow = serde_json::from_str(trimmed)
+            .map_err(|e| QuantCascadeError::Io(format!("corpus JSONL parse error: {e}")))?;
+        let full = if row.title.is_empty() {
+            row.text
+        } else {
+            format!("{} {}", row.title, row.text)
+        };
+        all_doc_texts_for_idf.push(full.clone());
+        doc_texts.insert(row.id, full);
+    }
+    let corpus_size = all_doc_texts_for_idf.len();
+    let idf = CorpusIdf::build(all_doc_texts_for_idf.iter().map(String::as_str));
+
+    let queries_str = String::from_utf8(queries_raw)
+        .map_err(|e| QuantCascadeError::Io(format!("queries UTF-8 error: {e}")))?;
+    let mut queries: HashMap<String, String> = HashMap::new();
+    for line in queries_str.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: BeirQueryRow = serde_json::from_str(trimmed)
+            .map_err(|e| QuantCascadeError::Io(format!("queries JSONL parse error: {e}")))?;
+        queries.insert(row.id, row.text);
+    }
+
+    let test_qrels_str = String::from_utf8(test_qrels_raw)
+        .map_err(|e| QuantCascadeError::Io(format!("test qrels UTF-8 error: {e}")))?;
+    let test_qrels_map = parse_qrels_tsv(&test_qrels_str);
+
+    // Parse real ONNX MiniLM teacher JSONL pools
+    let teacher_str = String::from_utf8(teacher_raw)
+        .map_err(|e| QuantCascadeError::Io(format!("teacher JSONL UTF-8 error: {e}")))?;
+    let mut train_rows: Vec<NeuralTeacherPoolRow> = Vec::new();
+    let mut test_rows: Vec<NeuralTeacherPoolRow> = Vec::new();
+    let mut needed_doc_ids: HashSet<String> = HashSet::new();
+
+    for (idx, line) in teacher_str.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: NeuralTeacherPoolRow = serde_json::from_str(trimmed).map_err(|e| {
+            QuantCascadeError::Io(format!(
+                "teacher JSONL parse error at line {}: {e}",
+                idx + 1
+            ))
+        })?;
+        if !queries.contains_key(&row.query_id) {
+            continue;
+        }
+        for c in &row.candidates {
+            if doc_texts.contains_key(&c.doc_id) {
+                needed_doc_ids.insert(c.doc_id.clone());
+            }
+        }
+        if row.split == "train" {
+            if train_rows.len() < max_train_queries {
+                train_rows.push(row);
+            }
+        } else if row.split == "test" {
+            test_rows.push(row);
+        }
+    }
+
+    if train_rows.is_empty() || test_rows.is_empty() {
+        return Err(QuantCascadeError::Io(format!(
+            "teacher JSONL must contain non-empty train ({}) and test ({}) splits",
+            train_rows.len(),
+            test_rows.len()
+        )));
+    }
+
+    // Encode each unique pool document ONCE into shared Arc<TokenMatrix> + bank
+    let mut sorted_dids: Vec<String> = needed_doc_ids.into_iter().collect();
+    sorted_dids.sort();
+    let encoder = LocalTokenEncoder::new(model_cfg.token_dim, seed ^ 0x4E45_5552_414C);
+    let mut did_to_bank: HashMap<String, usize> = HashMap::with_capacity(sorted_dids.len());
+    let mut bank_tokens: Vec<TokenMatrix> = Vec::with_capacity(sorted_dids.len());
+    let mut bank_arcs: Vec<Arc<TokenMatrix>> = Vec::with_capacity(sorted_dids.len());
+
+    for (bidx, did) in sorted_dids.iter().enumerate() {
+        did_to_bank.insert(did.clone(), bidx);
+        let text = doc_texts.get(did).map(String::as_str).unwrap_or("");
+        let mat = encoder.encode_text(text, model_cfg.max_doc_tokens, Some(&idf));
+        bank_tokens.push(mat.clone());
+        bank_arcs.push(Arc::new(mat));
+    }
+
+    // Deterministically split train_rows into 80% distillation train + 20% strictly disjoint
+    // full-100-candidate validation split (for leakage-free H3-v2 hardware-aware cascade selection)
+    // whenever >=25 train queries are present.
+    let use_val_split = train_rows.len() >= 25;
+    let mut train_fit_rows: Vec<&NeuralTeacherPoolRow> = Vec::new();
+    let mut val_rows: Vec<&NeuralTeacherPoolRow> = Vec::new();
+    for (idx, row) in train_rows.iter().enumerate() {
+        if use_val_split && idx % 5 == 4 {
+            val_rows.push(row);
+        } else {
+            train_fit_rows.push(row);
+        }
+    }
+
+    // Build training distillation pools (all positives + top-14 teacher-logit hard negatives + 10 strided tail docs)
+    let mut train_pools = Vec::with_capacity(train_fit_rows.len());
+    for row in train_fit_rows {
+        let qtext = &queries[&row.query_id];
+        let q_obj =
+            encoder.encode_query(&row.query_id, qtext, model_cfg.max_query_tokens, Some(&idf));
+
+        let raw_rrf: Vec<f32> = row.candidates.iter().map(|c| c.rrf_score).collect();
+        let raw_bm25: Vec<f32> = row.candidates.iter().map(|c| c.bm25_score).collect();
+        let raw_bge: Vec<f32> = row.candidates.iter().map(|c| c.bge_score).collect();
+        let z_rrf = z_normalize(&raw_rrf);
+        let z_bm25 = z_normalize(&raw_bm25);
+        let z_bge = z_normalize(&raw_bge);
+
+        // Select up to 28 informative training candidates preserving full teacher logit dynamic range
+        let mut chosen_idx: Vec<usize> = Vec::new();
+        let mut seen_idx: HashSet<usize> = HashSet::new();
+        for (i, c) in row.candidates.iter().enumerate() {
+            if c.rel > 0.0 && did_to_bank.contains_key(&c.doc_id) && seen_idx.insert(i) {
+                chosen_idx.push(i);
+            }
+        }
+        // Top-14 highest real MiniLM teacher-logit docs (strongest hard negatives & top positives)
+        let mut by_teacher: Vec<usize> = (0..row.candidates.len())
+            .filter(|&i| did_to_bank.contains_key(&row.candidates[i].doc_id))
+            .collect();
+        by_teacher.sort_by(|&a, &b| {
+            row.candidates[b]
+                .teacher_logit
+                .total_cmp(&row.candidates[a].teacher_logit)
+                .then_with(|| a.cmp(&b))
+        });
+        for &i in by_teacher.iter().take(14) {
+            if seen_idx.insert(i) {
+                chosen_idx.push(i);
+            }
+        }
+        // Strided 10 deeper candidates across the remaining teacher logit range
+        let rem: Vec<usize> = by_teacher
+            .into_iter()
+            .filter(|i| !seen_idx.contains(i))
+            .collect();
+        if !rem.is_empty() {
+            let stride = (rem.len() / 10).max(1);
+            for i in rem.into_iter().step_by(stride).take(10) {
+                if seen_idx.insert(i) {
+                    chosen_idx.push(i);
+                }
+            }
+        }
+        chosen_idx.sort_unstable();
+        if chosen_idx.is_empty() {
+            continue;
+        }
+
+        let mut cands = Vec::with_capacity(chosen_idx.len());
+        let mut t_scores = Vec::with_capacity(chosen_idx.len());
+        let mut labels = Vec::with_capacity(chosen_idx.len());
+        for i in chosen_idx {
+            let c = &row.candidates[i];
+            let bidx = did_to_bank[&c.doc_id];
+            let s0_hybrid = 2.5 * z_rrf[i] + 1.0 * z_bm25[i];
+            cands.push(CandidateDoc {
+                doc_id: c.doc_id.clone(),
+                stage0_rank: i,
+                stage0_score: s0_hybrid,
+                stage0_dense_score: Some(z_bge[i]),
+                tokens: Arc::clone(&bank_arcs[bidx]),
+                bank_index: Some(bidx),
+            });
+            t_scores.push(c.teacher_logit);
+            labels.push(c.rel);
+        }
+        train_pools.push(DistillPool {
+            query: q_obj,
+            candidates: cands,
+            teacher_scores: t_scores,
+            labels,
+        });
+    }
+
+    // Build held-out validation pools (full 100 candidates per query so cascade timing & routing
+    // match serving regime with zero blind-test peeking!)
+    let mut val_queries = Vec::with_capacity(val_rows.len());
+    let mut val_candidates = Vec::with_capacity(val_rows.len());
+    let mut val_qrels = Vec::with_capacity(val_rows.len());
+    for row in val_rows {
+        let qtext = &queries[&row.query_id];
+        let q_obj =
+            encoder.encode_query(&row.query_id, qtext, model_cfg.max_query_tokens, Some(&idf));
+        let qrel: HashMap<String, f32> = row
+            .candidates
+            .iter()
+            .filter(|c| c.rel > 0.0)
+            .map(|c| (c.doc_id.clone(), c.rel))
+            .collect();
+
+        let raw_rrf: Vec<f32> = row.candidates.iter().map(|c| c.rrf_score).collect();
+        let raw_bm25: Vec<f32> = row.candidates.iter().map(|c| c.bm25_score).collect();
+        let raw_bge: Vec<f32> = row.candidates.iter().map(|c| c.bge_score).collect();
+        let z_rrf = z_normalize(&raw_rrf);
+        let z_bm25 = z_normalize(&raw_bm25);
+        let z_bge = z_normalize(&raw_bge);
+
+        let mut cands = Vec::with_capacity(row.candidates.len());
+        for (rank, c) in row.candidates.iter().enumerate() {
+            let Some(&bidx) = did_to_bank.get(&c.doc_id) else {
+                continue;
+            };
+            let s0_hybrid = 2.5 * z_rrf[rank] + 1.0 * z_bm25[rank];
+            cands.push(CandidateDoc {
+                doc_id: c.doc_id.clone(),
+                stage0_rank: rank,
+                stage0_score: s0_hybrid,
+                stage0_dense_score: Some(z_bge[rank]),
+                tokens: Arc::clone(&bank_arcs[bidx]),
+                bank_index: Some(bidx),
+            });
+        }
+        val_queries.push(q_obj);
+        val_candidates.push(cands);
+        val_qrels.push(qrel);
+    }
+
+    // Build strictly blind test pools & measure Stage 0 BM25, BGE-small, and RRF ceilings
+    let mut eval_queries = Vec::with_capacity(test_rows.len());
+    let mut eval_candidates = Vec::with_capacity(test_rows.len());
+    let mut eval_qrels = Vec::with_capacity(test_rows.len());
+    let mut eval_teacher_scores = Vec::with_capacity(test_rows.len());
+    let mut bm25_ndcgs = Vec::with_capacity(test_rows.len());
+    let mut bge_ndcgs = Vec::with_capacity(test_rows.len());
+    let mut rrf_ndcgs = Vec::with_capacity(test_rows.len());
+
+    for row in &test_rows {
+        let qtext = &queries[&row.query_id];
+        let q_obj =
+            encoder.encode_query(&row.query_id, qtext, model_cfg.max_query_tokens, Some(&idf));
+        let qrel = test_qrels_map
+            .get(&row.query_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                row.candidates
+                    .iter()
+                    .filter(|c| c.rel > 0.0)
+                    .map(|c| (c.doc_id.clone(), c.rel))
+                    .collect()
+            });
+
+        let raw_rrf: Vec<f32> = row.candidates.iter().map(|c| c.rrf_score).collect();
+        let raw_bm25: Vec<f32> = row.candidates.iter().map(|c| c.bm25_score).collect();
+        let raw_bge: Vec<f32> = row.candidates.iter().map(|c| c.bge_score).collect();
+        let z_rrf = z_normalize(&raw_rrf);
+        let z_bm25 = z_normalize(&raw_bm25);
+        let z_bge = z_normalize(&raw_bge);
+
+        // Compute Stage 0 BM25, BGE-small, and RRF in-pool nDCG@10 cleanly
+        let mut bm25_ord: Vec<usize> = (0..row.candidates.len()).collect();
+        bm25_ord.sort_by(|&a, &b| {
+            row.candidates[b]
+                .bm25_score
+                .total_cmp(&row.candidates[a].bm25_score)
+                .then_with(|| row.candidates[a].doc_id.cmp(&row.candidates[b].doc_id))
+        });
+        let bm25_ids: Vec<String> = bm25_ord
+            .iter()
+            .map(|&i| row.candidates[i].doc_id.clone())
+            .collect();
+        bm25_ndcgs.push(crate::metrics::ndcg_at_k(&bm25_ids, &qrel, 10));
+
+        let mut rrf_ord: Vec<usize> = (0..row.candidates.len()).collect();
+        rrf_ord.sort_by(|&a, &b| {
+            row.candidates[b]
+                .rrf_score
+                .total_cmp(&row.candidates[a].rrf_score)
+                .then_with(|| row.candidates[a].doc_id.cmp(&row.candidates[b].doc_id))
+        });
+        let rrf_ids: Vec<String> = rrf_ord
+            .iter()
+            .map(|&i| row.candidates[i].doc_id.clone())
+            .collect();
+        rrf_ndcgs.push(crate::metrics::ndcg_at_k(&rrf_ids, &qrel, 10));
+
+        let mut bge_ord: Vec<usize> = (0..row.candidates.len()).collect();
+        bge_ord.sort_by(|&a, &b| {
+            row.candidates[b]
+                .bge_score
+                .total_cmp(&row.candidates[a].bge_score)
+                .then_with(|| row.candidates[a].doc_id.cmp(&row.candidates[b].doc_id))
+        });
+        let bge_ids: Vec<String> = bge_ord
+            .iter()
+            .map(|&i| row.candidates[i].doc_id.clone())
+            .collect();
+        bge_ndcgs.push(crate::metrics::ndcg_at_k(&bge_ids, &qrel, 10));
+
+        let mut cands = Vec::with_capacity(row.candidates.len());
+        let mut t_scores = Vec::with_capacity(row.candidates.len());
+        for (rank, c) in row.candidates.iter().enumerate() {
+            let Some(&bidx) = did_to_bank.get(&c.doc_id) else {
+                continue;
+            };
+            let s0_hybrid = 2.5 * z_rrf[rank] + 1.0 * z_bm25[rank];
+            cands.push(CandidateDoc {
+                doc_id: c.doc_id.clone(),
+                stage0_rank: rank,
+                stage0_score: s0_hybrid,
+                stage0_dense_score: Some(z_bge[rank]),
+                tokens: Arc::clone(&bank_arcs[bidx]),
+                bank_index: Some(bidx),
+            });
+            t_scores.push(c.teacher_logit);
+        }
+        eval_queries.push(q_obj);
+        eval_candidates.push(cands);
+        eval_qrels.push(qrel);
+        eval_teacher_scores.push(t_scores);
+    }
+
+    // Optionally read measured real ONNX teacher per-query latency & model size from sibling summary
+    let (teacher_latency_ms_per_query, teacher_model_size_mib) =
+        probe_onnx_teacher_telemetry(teacher_jsonl_path, name);
+
+    let mean_v = |xs: &[f64]| {
+        if xs.is_empty() {
+            0.0
+        } else {
+            xs.iter().sum::<f64>() / (xs.len() as f64)
+        }
+    };
+
+    Ok(RerankDataset {
+        name: name.to_string(),
+        track: DatasetTrack::RealPublicBeirNeural,
+        source_hashes,
+        corpus_size,
+        bank_tokens,
+        train_pools,
+        val_queries,
+        val_candidates,
+        val_qrels,
+        eval_queries,
+        eval_candidates,
+        eval_qrels,
+        eval_teacher_scores,
+        stage0_bm25_override_ndcg10: Some(mean_v(&bm25_ndcgs)),
+        stage0_dense_ndcg10: Some(mean_v(&bge_ndcgs)),
+        stage0_rrf_ndcg10: Some(mean_v(&rrf_ndcgs)),
+        teacher_model_name: Some(teacher_model_name.to_string()),
+        teacher_latency_ms_per_query,
+        teacher_model_size_mib,
+    })
+}
+
+fn probe_onnx_teacher_telemetry(
+    teacher_jsonl_path: &Path,
+    dataset_name: &str,
+) -> (Option<f64>, Option<f64>) {
+    let Some(parent) = teacher_jsonl_path.parent() else {
+        return (None, None);
+    };
+    let mut latency_ms = None;
+    let summary_path = parent.join("minilm_ce_summary.json");
+    if let Ok(raw) = fs::read_to_string(&summary_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let key = if dataset_name.contains("scifact") {
+                "scifact"
+            } else if dataset_name.contains("nfcorpus") {
+                "nfcorpus"
+            } else {
+                dataset_name
+            };
+            if let Some(ds) = val.get("datasets").and_then(|d| d.get(key)) {
+                let elapsed = ds.get("elapsed_sec").and_then(serde_json::Value::as_f64);
+                let n_tr = ds.get("train_queries").and_then(serde_json::Value::as_f64);
+                let n_te = ds.get("test_queries").and_then(serde_json::Value::as_f64);
+                if let (Some(sec), Some(tr), Some(te)) = (elapsed, n_tr, n_te) {
+                    let total_q = tr + te;
+                    if total_q > 0.0 && sec > 0.0 {
+                        latency_ms = Some(1000.0 * sec / total_q);
+                    }
+                }
+            }
+        }
+    }
+    let onnx_path = parent
+        .join("models")
+        .join("ms-marco-MiniLM-L-6-v2")
+        .join("onnx")
+        .join("model_quantized.onnx");
+    let model_mib = fs::metadata(&onnx_path)
+        .ok()
+        .map(|m| m.len() as f64 / (1024.0 * 1024.0));
+    (latency_ms, model_mib)
 }
 
 fn parse_qrels_tsv(content: &str) -> BTreeMap<String, HashMap<String, f32>> {
@@ -1316,6 +1843,7 @@ pub fn generate_synth_hardneg_dataset(
                 doc_id,
                 stage0_rank: rank,
                 stage0_score: s0,
+                stage0_dense_score: None,
                 tokens: Arc::clone(&bank_arcs[didx]),
                 bank_index: Some(didx),
             });
@@ -1389,9 +1917,18 @@ pub fn generate_synth_hardneg_dataset(
         corpus_size: total_docs,
         bank_tokens,
         train_pools,
+        val_queries: Vec::new(),
+        val_candidates: Vec::new(),
+        val_qrels: Vec::new(),
         eval_queries,
         eval_candidates,
         eval_qrels,
         eval_teacher_scores,
+        stage0_bm25_override_ndcg10: None,
+        stage0_dense_ndcg10: None,
+        stage0_rrf_ndcg10: None,
+        teacher_model_name: None,
+        teacher_latency_ms_per_query: None,
+        teacher_model_size_mib: None,
     }
 }

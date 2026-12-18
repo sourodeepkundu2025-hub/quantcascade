@@ -80,7 +80,14 @@ impl DistillationLoss {
     }
 }
 
-/// Hofstätter et al. (2020) Margin-MSE loss over all informative teacher-ordered pairs.
+/// Hofstätter et al. (2020) Margin-MSE loss with scale normalization and top-rank anchoring.
+///
+/// Raw neural cross-encoder logits (e.g. `ms-marco-MiniLM-L-6-v2` in `[-11.3, +8.9]`) have
+/// standard deviation `~3.5` and `>85%` irrelevant-vs-irrelevant tail pairs. Normalizing by
+/// `sigma_t = max(std(teacher), 1.0)` preserves all pairwise margin ratios while keeping
+/// gradients `O(1)`, and anchoring each ordered pair `(i, j)` (`t_i > t_j`) by teacher
+/// top-rank prominence `p_i = softmax((t / sigma_t) / 1.5)_i` focuses capacity on top-k
+/// ranking margins while preserving an exact analytical gradient w.r.t. `student`.
 pub fn margin_mse_loss_and_grad(
     student: &[f32],
     teacher: &[f32],
@@ -88,34 +95,57 @@ pub fn margin_mse_loss_and_grad(
 ) -> (f32, Vec<f32>) {
     let n = student.len();
     let mut grads = vec![0.0f32; n];
+    if n < 2 {
+        return (0.0, grads);
+    }
+
+    // Per-query scale normalization (no-op when std(teacher) <= 1.0; stabilizes wide neural logits)
+    let mean_t = teacher.iter().copied().sum::<f32>() / (n as f32);
+    let var_t = teacher
+        .iter()
+        .map(|&t| {
+            let d = t - mean_t;
+            d * d
+        })
+        .sum::<f32>()
+        / (n as f32);
+    let scale_t = var_t.sqrt().max(1.0);
+    let inv_scale = scale_t.recip();
+    let t_norm: Vec<f32> = teacher.iter().map(|&t| t * inv_scale).collect();
+
+    // Teacher-only top-rank prominence weights p_i = softmax(t_norm / 1.5)
+    let (p_top, _) = softmax_and_log(&t_norm, 1.0 / 1.5);
+
     let mut sum_sq = 0.0f64;
-    let mut count = 0usize;
+    let mut weight_sum = 0.0f64;
 
     for i in 0..n {
+        let wi = f64::from(p_top[i]);
         for j in 0..n {
             if i == j {
                 continue;
             }
-            let t_margin = teacher[i] - teacher[j];
-            if t_margin > min_teacher_gap {
+            if teacher[i] - teacher[j] > min_teacher_gap {
+                let t_margin = t_norm[i] - t_norm[j];
                 let s_margin = student[i] - student[j];
                 let diff = s_margin - t_margin;
-                sum_sq += f64::from(diff) * f64::from(diff);
-                grads[i] += 2.0 * diff;
-                grads[j] -= 2.0 * diff;
-                count += 1;
+                sum_sq += wi * f64::from(diff) * f64::from(diff);
+                let g = (2.0 * wi * f64::from(diff)) as f32;
+                grads[i] += g;
+                grads[j] -= g;
+                weight_sum += wi;
             }
         }
     }
 
-    if count == 0 {
+    if weight_sum <= 1e-12 {
         return (0.0, grads);
     }
-    let inv = 1.0 / (count as f32);
+    let inv = (1.0 / weight_sum) as f32;
     for g in &mut grads {
         *g *= inv;
     }
-    ((sum_sq / (count as f64)) as f32, grads)
+    ((sum_sq / weight_sum) as f32, grads)
 }
 
 /// Temperature-scaled Listwise KL-divergence `tau^2 * KL(softmax(t/tau) || softmax(s/tau))`.

@@ -1421,7 +1421,10 @@ fn compute_raw_match_features_quant(
     out[12] = (doc.stage0_score * 0.1).tanh();
     out[13] = 1.0 / (1.0 + 0.1 * (doc.stage0_rank as f32));
     out[14] = (l_d as f32).ln_1p() * 0.25;
-    out[15] = ((l_q as f32) / (l_d as f32)).min(2.0);
+    out[15] = match doc.stage0_dense_score {
+        Some(z_dense) => (z_dense * 0.4).tanh(),
+        None => ((l_q as f32) / (l_d as f32)).min(2.0),
+    };
 }
 
 #[cfg(test)]

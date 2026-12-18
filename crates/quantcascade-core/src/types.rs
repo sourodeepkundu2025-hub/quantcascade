@@ -12,6 +12,8 @@ pub enum ModelBackend {
     DeterministicLocal,
     /// External ONNX neural cross-encoder (MiniLM / BGE-Reranker) via `--features onnx`.
     OnnxNeural,
+    /// Pure-Rust student distilled from real ONNX `cross-encoder/ms-marco-MiniLM-L-6-v2` teacher logits.
+    OnnxMinilmL6V2Teacher,
 }
 
 impl ModelBackend {
@@ -19,6 +21,16 @@ impl ModelBackend {
         match self {
             Self::DeterministicLocal => "deterministic_local",
             Self::OnnxNeural => "onnx_neural",
+            Self::OnnxMinilmL6V2Teacher => "onnx_minilm_l6_v2_teacher",
+        }
+    }
+
+    pub fn parse_label(s: &str) -> Option<Self> {
+        match s {
+            "deterministic_local" => Some(Self::DeterministicLocal),
+            "onnx_neural" => Some(Self::OnnxNeural),
+            "onnx_minilm_l6_v2_teacher" => Some(Self::OnnxMinilmL6V2Teacher),
+            _ => None,
         }
     }
 }
@@ -120,8 +132,11 @@ pub struct CandidateDoc {
     pub doc_id: String,
     /// Zero-based Stage 0 rank (e.g. BM25+).
     pub stage0_rank: usize,
-    /// Stage 0 lexical retrieval score.
+    /// Stage 0 lexical/hybrid retrieval score.
     pub stage0_score: f32,
+    /// Optional per-query z-normalized Stage 0 neural dense score (e.g. BGE-small-en-v1.5).
+    #[serde(default)]
+    pub stage0_dense_score: Option<f32>,
     /// Encoded FP32 token embeddings (shared via Arc across candidate pools to keep RSS lean).
     pub tokens: Arc<TokenMatrix>,
     /// Optional index into a pre-quantized corpus token bank for fast Stage 1 MaxSim.
