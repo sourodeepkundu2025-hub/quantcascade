@@ -37,6 +37,9 @@ pub struct ParetoPoint {
     pub teacher_recovery_pct: Option<f64>,
     pub checkpoint_logical_hash: String,
     pub bootstrap_vs_b0: Option<BootstrapResult>,
+    /// Paired bootstrap against the exact same-loss FP32 exhaustive parent (`B = 10,000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_vs_fp32: Option<BootstrapResult>,
 }
 
 /// Output of the hardware-aware Pareto cascade auto-selector (`H3-v2`).
@@ -82,7 +85,7 @@ pub fn select_hardware_aware_cascade(
     let full_p95 = full_s2.p95_ms.max(1e-9);
     let full_p99 = full_s2.p99_ms.max(1e-9);
 
-    let mut qualified: Vec<&ParetoPoint> = cascaded
+    let qualified: Vec<&ParetoPoint> = cascaded
         .iter()
         .copied()
         .filter(|p| {
@@ -93,14 +96,26 @@ pub fn select_hardware_aware_cascade(
         .collect();
 
     if !qualified.is_empty() {
-        qualified.sort_by(|a, b| {
-            a.p95_ms
-                .total_cmp(&b.p95_ms)
-                .then_with(|| a.memory_mib.total_cmp(&b.memory_mib))
+        let min_p95 = qualified
+            .iter()
+            .map(|p| p.p95_ms)
+            .fold(f64::INFINITY, f64::min);
+        // Memory-aware 5% latency tie-band: among qualifying configs statistically tied with
+        // the fastest measured validation p95 (within 5% or 0.01ms), prefer lowest resident RAM!
+        let tie_cap = min_p95 * 1.05 + 0.01;
+        let mut near_fastest: Vec<&ParetoPoint> = qualified
+            .iter()
+            .copied()
+            .filter(|p| p.p95_ms <= tie_cap)
+            .collect();
+        near_fastest.sort_by(|a, b| {
+            a.memory_mib
+                .total_cmp(&b.memory_mib)
+                .then_with(|| a.p95_ms.total_cmp(&b.p95_ms))
                 .then_with(|| b.ndcg_at_10.total_cmp(&a.ndcg_at_10))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let best = qualified[0];
+        let best = near_fastest[0];
         let ret = best.ndcg_at_10 / full_ndcg;
         let speedup = full_p95 / best.p95_ms.max(1e-9);
         let p99_r = best.p99_ms / full_p99;
@@ -114,7 +129,9 @@ pub fn select_hardware_aware_cascade(
             p95_speedup_x: speedup,
             p99_ratio: p99_r,
             reason: format!(
-                "lowest measured p95 ({:.2}ms, {:.2}x speedup) among {} configs meeting ret>={:.1}% & p99<={:.2}x",
+                "lowest RAM ({:.2}MiB) within 5% p95 tie-band of min {:.2}ms (selected {:.2}ms, {:.2}x speedup) among {} configs meeting ret>={:.1}% & p99<={:.2}x",
+                best.memory_mib,
+                min_p95,
                 best.p95_ms,
                 speedup,
                 qualified.len(),
@@ -170,6 +187,12 @@ pub struct HypervolumeRefBox {
 
 impl HypervolumeRefBox {
     pub fn from_points(points: &[ParetoPoint]) -> Self {
+        Self::from_points_with_slack(points, 1.15)
+    }
+
+    /// Construct a shared 3D reference box using multiplier `slack` (`>= 1.0`, e.g., `1.05`, `1.15`, `1.25`).
+    pub fn from_points_with_slack(points: &[ParetoPoint], slack: f64) -> Self {
+        let s = slack.max(1.0);
         let max_p95 = points
             .iter()
             .map(|p| p.p95_ms)
@@ -183,8 +206,8 @@ impl HypervolumeRefBox {
         Self {
             min_ndcg: 0.0,
             max_ndcg: 1.0,
-            ref_p95_ms: max_p95 * 1.15,
-            ref_memory_mib: max_mem * 1.15,
+            ref_p95_ms: max_p95 * s,
+            ref_memory_mib: max_mem * s,
         }
     }
 

@@ -210,6 +210,7 @@ fn exact_3d_hypervolume_matches_analytical_union_of_boxes() {
         teacher_recovery_pct: None,
         checkpoint_logical_hash: "h".to_string(),
         bootstrap_vs_b0: None,
+        bootstrap_vs_fp32: None,
     };
 
     // Normalized box A: (0.8, 0.5, 0.6) -> vol = 0.24

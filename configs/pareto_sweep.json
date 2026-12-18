@@ -1,12 +1,19 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "project": "quantcascade",
   "seed": 42,
-  "bootstrap_resamples": 2000,
+  "bootstrap_resamples": 10000,
   "latency_warmup_reps": 1,
   "latency_timed_reps": 5,
+  "val_timed_reps": 5,
   "top_k": 10,
   "candidate_pool_size": 100,
+  "cascade_selector": {
+    "min_retention": 0.985,
+    "max_p99_ratio": 1.05,
+    "p95_tie_band_ratio": 0.05
+  },
+  "hv_ref_slacks": [1.05, 1.15, 1.25],
   "model": {
     "token_dim": 128,
     "proj_dim": 64,
@@ -36,10 +43,10 @@
     { "name": "int4_g32", "precision": { "Int4Groupwise": 32 }, "smoothquant_alpha": null }
   ],
   "cascade_profiles": [
-    { "name": "exhaustive_s2", "tau_query": 1000000.0, "rho_min": 1.0, "w_low": 1000000.0, "w_high": 1000000.0 },
-    { "name": "band_conservative", "tau_query": 1.4, "rho_min": 0.65, "w_low": 0.9, "w_high": 4.0 },
-    { "name": "band_balanced", "tau_query": 0.85, "rho_min": 0.45, "w_low": 0.55, "w_high": 3.5 },
-    { "name": "band_aggressive", "tau_query": 0.45, "rho_min": 0.25, "w_low": 0.30, "w_high": 2.5 },
-    { "name": "stage1_only", "tau_query": 0.0, "rho_min": -1.0, "w_low": 0.0, "w_high": 0.0 }
+    { "name": "exhaustive_s2", "tau_query": 1000000.0, "rho_min": 1.0, "w_low": 1000000.0, "w_high": 1000000.0, "use_plaid": false },
+    { "name": "band_conservative", "tau_query": 1.4, "rho_min": 0.65, "w_low": 0.85, "w_high": 4.5, "use_plaid": false },
+    { "name": "band_balanced", "tau_query": 0.85, "rho_min": 0.45, "w_low": 0.50, "w_high": 3.8, "use_plaid": true },
+    { "name": "band_aggressive", "tau_query": 0.45, "rho_min": 0.25, "w_low": 0.25, "w_high": 2.8, "use_plaid": true },
+    { "name": "stage1_only", "tau_query": 0.0, "rho_min": -1.0, "w_low": 0.0, "w_high": 0.0, "use_plaid": true }
   ]
 }

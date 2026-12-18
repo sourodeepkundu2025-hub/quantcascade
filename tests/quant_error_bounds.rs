@@ -185,3 +185,133 @@ fn int4_fused_unpack_matches_dequantized_matvec() {
         );
     }
 }
+
+#[test]
+fn quantized_stage1_and_stage2_never_read_fp32_doc_tokens_when_bank_present() {
+    use std::sync::Arc;
+
+    use quantcascade_core::cascade::{CascadeConfig, CascadeRouter};
+    use quantcascade_core::cross_reranker::{CrossRerankerFp32, SmoothQuantStats};
+    use quantcascade_core::maxsim::{MaxSimScorer, QuantizedTokenBank};
+    use quantcascade_core::tokenizer::{CorpusIdf, LocalTokenEncoder};
+    use quantcascade_core::types::{CandidateDoc, ModelConfig, TokenMatrix};
+
+    let cfg = ModelConfig::default();
+    let docs_txt = [
+        "statins reduce low density lipoprotein cholesterol and cardiovascular mortality in clinical trials",
+        "crispr cas9 base editing enables precise nucleotide conversion in mammalian cells",
+        "smoothquant channel migration balances activation and weight quantization ranges cleanly",
+        "unrelated background abstract covering maritime navigation and historical cartography",
+    ];
+    let idf = CorpusIdf::build(docs_txt.iter().copied());
+    let enc = LocalTokenEncoder::new(cfg.token_dim, 42);
+    let q = enc.encode_query(
+        "q_poison",
+        "how statins reduce cholesterol and cardiovascular mortality",
+        cfg.max_query_tokens,
+        Some(&idf),
+    );
+    let doc_mats: Vec<TokenMatrix> = docs_txt
+        .iter()
+        .map(|t| enc.encode_text(t, cfg.max_doc_tokens, Some(&idf)))
+        .collect();
+
+    let clean_cands: Vec<CandidateDoc> = doc_mats
+        .iter()
+        .enumerate()
+        .map(|(i, m)| CandidateDoc {
+            doc_id: format!("d{i}"),
+            stage0_rank: i,
+            stage0_score: 10.0 - (i as f32) * 2.0,
+            stage0_dense_score: Some(1.2 - (i as f32) * 0.6),
+            tokens: Arc::new(m.clone()),
+            bank_index: Some(i),
+        })
+        .collect();
+
+    // Poison EVERY single FP32 element of CandidateDoc.tokens.data with f32::NAN!
+    let poisoned_cands: Vec<CandidateDoc> = clean_cands
+        .iter()
+        .map(|c| {
+            let mut bad = (*c.tokens).clone();
+            bad.data.fill(f32::NAN);
+            CandidateDoc {
+                doc_id: c.doc_id.clone(),
+                stage0_rank: c.stage0_rank,
+                stage0_score: c.stage0_score,
+                stage0_dense_score: c.stage0_dense_score,
+                tokens: Arc::new(bad),
+                bank_index: c.bank_index,
+            }
+        })
+        .collect();
+
+    let fp32_model = CrossRerankerFp32::init_deterministic(cfg.clone(), 42).expect("init");
+    let sq_stats = SmoothQuantStats {
+        w_q_act_max: vec![0.4f32; cfg.token_dim],
+        w_k_act_max: vec![0.4f32; cfg.token_dim],
+        w1_act_max: vec![1.2f32; cfg.mlp_input_dim()],
+        w2_act_max: vec![0.9f32; cfg.mlp_hidden1],
+    };
+
+    let all_precisions = [
+        QuantConfig::fp32(),
+        QuantConfig::fp16_sim(),
+        QuantConfig::int8(None),
+        QuantConfig::int8(Some(0.5)),
+        QuantConfig::int4(128),
+        QuantConfig::int4(64),
+        QuantConfig::int4(32),
+    ];
+
+    for qcfg in all_precisions {
+        let bank = QuantizedTokenBank::build(&doc_mats, qcfg).expect("build bank");
+        let sq_ref = qcfg.smoothquant_alpha.map(|_| &sq_stats);
+        let reranker = fp32_model.quantize(qcfg, sq_ref).expect("quantize");
+        let s1 = MaxSimScorer::default();
+
+        // 1. Stage 1 MaxSim isolation
+        let (s1_clean, _) = s1.score_candidates(&q, &clean_cands, Some(&bank), None);
+        let (s1_poison, _) = s1.score_candidates(&q, &poisoned_cands, Some(&bank), None);
+        for i in 0..clean_cands.len() {
+            assert!(
+                s1_poison[i].is_finite(),
+                "{} Stage 1 produced NaN/Inf on doc {i}",
+                qcfg.label()
+            );
+            assert_eq!(
+                s1_clean[i].to_bits(),
+                s1_poison[i].to_bits(),
+                "{} Stage 1 diverged when FP32 doc.tokens was poisoned",
+                qcfg.label()
+            );
+        }
+
+        // 2. Stage 2 CrossReranker (W_K + raw match features) isolation
+        let s2_clean = reranker.score_all_with_bank(&q, &clean_cands, Some(&bank));
+        let s2_poison = reranker.score_all_with_bank(&q, &poisoned_cands, Some(&bank));
+        for i in 0..clean_cands.len() {
+            assert!(
+                s2_poison[i].is_finite(),
+                "{} Stage 2 produced NaN/Inf on doc {i}",
+                qcfg.label()
+            );
+            assert_eq!(
+                s2_clean[i].to_bits(),
+                s2_poison[i].to_bits(),
+                "{} Stage 2 read FP32 doc.tokens instead of QuantizedTokenBank!",
+                qcfg.label()
+            );
+        }
+
+        // 3. Full CascadeRouter isolation
+        let router = CascadeRouter::new(s1, reranker, CascadeConfig::exhaustive_stage2(4));
+        let out_clean = router.rerank(&q, &clean_cands, Some(&bank), None);
+        let out_poison = router.rerank(&q, &poisoned_cands, Some(&bank), None);
+        assert_eq!(out_clean.ranked.len(), out_poison.ranked.len());
+        for (a, b) in out_clean.ranked.iter().zip(out_poison.ranked.iter()) {
+            assert_eq!(a.doc_id, b.doc_id);
+            assert_eq!(a.final_score.to_bits(), b.final_score.to_bits());
+        }
+    }
+}

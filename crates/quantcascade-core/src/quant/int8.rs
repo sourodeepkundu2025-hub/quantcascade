@@ -217,20 +217,26 @@ impl Int8Matrix {
     pub fn dequantize_all(&self) -> Vec<f32> {
         let mut out = vec![0.0f32; self.rows * self.cols];
         for r in 0..self.rows {
-            let s = self.row_scales[r];
-            let src = &self.weights[r * self.cols..(r + 1) * self.cols];
-            let dst = &mut out[r * self.cols..(r + 1) * self.cols];
-            if let Some(ref inv_sm) = self.inv_smooth_scales {
-                for ((d, &q), &ism) in dst.iter_mut().zip(src.iter()).zip(inv_sm.iter()) {
-                    *d = f32::from(q) * s * ism;
-                }
-            } else {
-                for (d, &q) in dst.iter_mut().zip(src.iter()) {
-                    *d = f32::from(q) * s;
-                }
-            }
+            self.dequantize_row_into(r, &mut out[r * self.cols..(r + 1) * self.cols]);
         }
         out
+    }
+
+    /// Zero-allocation dequantization of row `row_idx` into `dst`.
+    #[inline]
+    pub fn dequantize_row_into(&self, row_idx: usize, dst: &mut [f32]) {
+        debug_assert_eq!(dst.len(), self.cols);
+        let s = self.row_scales[row_idx];
+        let src = &self.weights[row_idx * self.cols..(row_idx + 1) * self.cols];
+        if let Some(ref inv_sm) = self.inv_smooth_scales {
+            for ((d, &q), &ism) in dst.iter_mut().zip(src.iter()).zip(inv_sm.iter()) {
+                *d = f32::from(q) * s * ism;
+            }
+        } else {
+            for (d, &q) in dst.iter_mut().zip(src.iter()) {
+                *d = f32::from(q) * s;
+            }
+        }
     }
 
     /// Dot product of quantized row `row_idx` with an already-quantized `i8` vector `x_q`.

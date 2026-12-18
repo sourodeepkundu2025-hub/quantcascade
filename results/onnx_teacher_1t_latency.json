@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "model": "Xenova/ms-marco-MiniLM-L-6-v2 (onnx/model_quantized.onnx)",
+  "model_size_mib": 22.0714,
+  "model_sha256": "e9d8ebf845c413e981c175bfe49a3bfa9b3dcce2a3ba54875ee5df5a58639fbe",
+  "onnxruntime_version": "1.32.0",
+  "execution_provider": "CPUExecutionProvider",
+  "threads": 1,
+  "datasets": {
+    "scifact": {
+      "dataset": "beir/scifact",
+      "threads": 1,
+      "warmup_queries": 2,
+      "num_queries": 30,
+      "candidates_per_query": 100,
+      "max_length": 160,
+      "batch_size": 32,
+      "p50_ms": 4477.542,
+      "p50_iqr_ms": 133.344,
+      "p95_ms": 4634.727,
+      "p99_ms": 4684.317,
+      "mean_ms": 4503.526,
+      "qps": 0.222
+    },
+    "nfcorpus": {
+      "dataset": "beir/nfcorpus",
+      "threads": 1,
+      "warmup_queries": 2,
+      "num_queries": 30,
+      "candidates_per_query": 100,
+      "max_length": 160,
+      "batch_size": 32,
+      "p50_ms": 4486.667,
+      "p50_iqr_ms": 91.255,
+      "p95_ms": 4602.534,
+      "p99_ms": 4639.442,
+      "mean_ms": 4491.067,
+      "qps": 0.2227
+    }
+  }
+}

@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::quant::fp16_sim::round_trip_fp16;
 use crate::quant::int8::quantize_vector_i8;
 use crate::quant::{dot_f32, Precision, QuantConfig, QuantizedMatrix};
 use crate::tokenizer::splitmix64;
@@ -857,6 +858,8 @@ pub struct PreparedCrossQuery {
     pub l_q: usize,
     pub q_proj: Vec<f32>,
     pub q_bar: Vec<f32>,
+    /// Pre-rounded IEEE-754 binary16 query tokens (`l_q x token_dim`) for symmetric FP16-sim affinity.
+    pub q_fp16: Vec<f32>,
     /// Pre-quantized symmetric INT8 query tokens (`l_q x token_dim`) for quantized raw affinity.
     pub q_i8: Vec<i8>,
     pub q_i8_scales: Vec<f32>,
@@ -866,6 +869,7 @@ pub struct PreparedCrossQuery {
 #[derive(Debug, Default, Clone)]
 pub struct CrossScratch {
     k_proj: Vec<f32>,
+    doc_row_buf: Vec<f32>,
     x_i8_buf: Vec<i8>,
     features: Vec<f32>,
     attn_doc_w: Vec<f32>,
@@ -923,17 +927,23 @@ impl CrossReranker {
                 q_bar[c] += wi * q_row[c];
             }
         }
+        let mut q_fp16 = vec![0.0f32; l_q * self.config.token_dim];
         let mut q_i8 = vec![0i8; l_q * self.config.token_dim];
         let mut q_i8_scales = vec![0.0f32; l_q];
         let d_in = self.config.token_dim;
         for i in 0..l_q {
-            q_i8_scales[i] =
-                quantize_vector_i8(query.tokens.row(i), &mut q_i8[i * d_in..(i + 1) * d_in]);
+            let q_row = query.tokens.row(i);
+            let fp16_dst = &mut q_fp16[i * d_in..(i + 1) * d_in];
+            for (dst, &v) in fp16_dst.iter_mut().zip(q_row.iter()) {
+                *dst = round_trip_fp16(v);
+            }
+            q_i8_scales[i] = quantize_vector_i8(q_row, &mut q_i8[i * d_in..(i + 1) * d_in]);
         }
         PreparedCrossQuery {
             l_q,
             q_proj,
             q_bar,
+            q_fp16,
             q_i8,
             q_i8_scales,
         }
@@ -962,45 +972,70 @@ impl CrossReranker {
     ) -> f32 {
         let cfg = &self.config;
         let l_q = prepared.l_q;
-        let l_d = doc.tokens.num_tokens.max(1);
+        let l_d = doc_bank_mat
+            .map_or(doc.tokens.num_tokens, QuantizedMatrix::rows)
+            .max(1);
         let d_in = cfg.token_dim;
         let d_p = cfg.proj_dim;
         let n_heads = cfg.num_heads;
         let d_h = cfg.head_dim();
         let inv_sqrt_dh = (d_h as f32).sqrt().recip();
 
-        // Project document tokens through quantized W_K (reusing pre-quantized bank tokens when available!)
+        // Project document tokens through quantized W_K.
+        // STRICT ZERO-FP32-FALLBACK CONTRACT: when `doc_bank_mat` is `Some(bm)`, every
+        // document token is read/unpacked strictly from `bm` (FP32, FP16-sim LUT, INT8,
+        // INT8+SmoothQuant, or packed INT4 nibbles) with ZERO reads of `doc.tokens`.
         scratch.k_proj.resize(l_d * d_p, 0.0);
+        scratch.doc_row_buf.resize(d_in, 0.0);
         scratch.x_i8_buf.resize(d_in, 0);
-        let use_cached_i8 = matches!(
-            self.quant_config.precision,
-            Precision::Int8PerChannel | Precision::Int4Groupwise(_)
-        ) && self.quant_config.smoothquant_alpha.is_none();
 
-        if let Some(QuantizedMatrix::Int8(dm)) = doc_bank_mat {
-            if use_cached_i8 && dm.rows == l_d && dm.cols == d_in {
-                for j in 0..l_d {
-                    let x_q = &dm.weights[j * d_in..(j + 1) * d_in];
-                    let x_s = dm.row_scales[j];
-                    let out_row = &mut scratch.k_proj[j * d_p..(j + 1) * d_p];
-                    self.w_k
-                        .matvec_with_cached_i8(doc.tokens.row(j), x_q, x_s, out_row);
+        if let Some(bm) = doc_bank_mat.filter(|m| m.rows() == l_d && m.cols() == d_in) {
+            match bm {
+                QuantizedMatrix::Int8(dm) if self.quant_config.smoothquant_alpha.is_none() => {
+                    for j in 0..l_d {
+                        let x_q = &dm.weights[j * d_in..(j + 1) * d_in];
+                        let x_s = dm.row_scales[j];
+                        let out_row = &mut scratch.k_proj[j * d_p..(j + 1) * d_p];
+                        if !self.w_k.matvec_prequantized_only(x_q, x_s, out_row) {
+                            dm.dequantize_row_into(j, &mut scratch.doc_row_buf);
+                            self.w_k.matvec(&scratch.doc_row_buf, out_row);
+                        }
+                    }
                 }
-            } else {
-                for j in 0..l_d {
-                    let d_row = doc.tokens.row(j);
-                    let out_row = &mut scratch.k_proj[j * d_p..(j + 1) * d_p];
-                    self.w_k.matvec(d_row, out_row);
+                QuantizedMatrix::Fp32(dm) => {
+                    for j in 0..l_d {
+                        let d_row = &dm.data[j * d_in..(j + 1) * d_in];
+                        let out_row = &mut scratch.k_proj[j * d_p..(j + 1) * d_p];
+                        self.w_k.matvec(d_row, out_row);
+                    }
+                }
+                // INT8+SmoothQuant, INT4-g32/g64/g128 packed nibbles, and FP16-sim LUT:
+                // unpack strictly from `doc_bank_mat` into L1-resident scratch buffer (zero FP32 reads!).
+                other_bank => {
+                    for j in 0..l_d {
+                        other_bank.dequantize_row_into(j, &mut scratch.doc_row_buf);
+                        let out_row = &mut scratch.k_proj[j * d_p..(j + 1) * d_p];
+                        self.w_k.matvec(&scratch.doc_row_buf, out_row);
+                    }
                 }
             }
         } else {
+            // Standalone scoring without a pre-built token bank (e.g. direct unit calls)
+            let use_cached_i8 = matches!(
+                self.quant_config.precision,
+                Precision::Int8PerChannel | Precision::Int4Groupwise(_)
+            ) && self.quant_config.smoothquant_alpha.is_none();
             for j in 0..l_d {
                 let d_row = doc.tokens.row(j);
                 let out_row = &mut scratch.k_proj[j * d_p..(j + 1) * d_p];
                 if use_cached_i8 {
                     let s = quantize_vector_i8(d_row, &mut scratch.x_i8_buf);
-                    self.w_k
-                        .matvec_with_cached_i8(d_row, &scratch.x_i8_buf, s, out_row);
+                    if !self
+                        .w_k
+                        .matvec_prequantized_only(&scratch.x_i8_buf, s, out_row)
+                    {
+                        self.w_k.matvec(d_row, out_row);
+                    }
                 } else {
                     self.w_k.matvec(d_row, out_row);
                 }
@@ -1191,7 +1226,9 @@ fn compute_raw_match_features_quant(
     out: &mut [f32],
 ) {
     let l_q = query.tokens.num_tokens.max(1);
-    let l_d = doc.tokens.num_tokens.max(1);
+    let l_d = doc_bank_mat
+        .map_or(doc.tokens.num_tokens, QuantizedMatrix::rows)
+        .max(1);
     let d_in = query.tokens.dim;
 
     raw.resize(l_q * l_d, 0.0);
@@ -1283,9 +1320,38 @@ fn compute_raw_match_features_quant(
                     }
                 }
             }
-            (_, Some(QuantizedMatrix::Fp16Sim(dm))) if dm.rows == l_d && dm.cols == d_in => {
+            (pq_opt, Some(QuantizedMatrix::Fp16Sim(dm))) if dm.rows == l_d && dm.cols == d_in => {
+                let q_f16 = pq_opt.map_or(q, |pq| &pq.q_fp16[i * d_in..(i + 1) * d_in]);
                 for j in 0..l_d {
-                    let s = dm.dot_row_f32(j, q);
+                    let s = dm.dot_row_f32(j, q_f16);
+                    raw[i * l_d + j] = s;
+                    if s > max1 {
+                        max2 = max1;
+                        max1 = s;
+                    } else if s > max2 {
+                        max2 = s;
+                    }
+                    let de = (s - 0.95) * (s - 0.95);
+                    let d1 = (s - 0.72) * (s - 0.72);
+                    let d2 = (s - 0.45) * (s - 0.45);
+                    let dl = (s - 0.20) * (s - 0.20);
+                    if de < min_de {
+                        min_de = de;
+                    }
+                    if d1 < min_d1 {
+                        min_d1 = d1;
+                    }
+                    if d2 < min_d2 {
+                        min_d2 = d2;
+                    }
+                    if dl < min_dl {
+                        min_dl = dl;
+                    }
+                }
+            }
+            (_, Some(QuantizedMatrix::Fp32(dm))) if dm.rows == l_d && dm.cols == d_in => {
+                for j in 0..l_d {
+                    let s = dm.dot_row(j, q);
                     raw[i * l_d + j] = s;
                     if s > max1 {
                         max2 = max1;

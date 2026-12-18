@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::quant::fp16_sim::round_trip_fp16;
 use crate::quant::int8::quantize_vector_i8;
 use crate::quant::{dot_f32, Precision, QuantConfig, QuantizedMatrix};
 use crate::tokenizer::{l2_normalize, splitmix64};
@@ -261,6 +262,8 @@ pub struct PreparedMaxSimQuery {
     pub idf_weights: Vec<f32>,
     /// FP32 query tokens (after optional learned projection).
     pub f32_tokens: Vec<f32>,
+    /// Binary16-rounded query tokens for symmetric FP16-sim MaxSim evaluation.
+    pub fp16_tokens: Vec<f32>,
     /// Pre-quantized symmetric INT8 query tokens (used directly by INT8 & INT4 doc banks).
     pub i8_tokens: Vec<i8>,
     pub i8_scales: Vec<f32>,
@@ -282,7 +285,7 @@ impl Default for MaxSimScorer {
     fn default() -> Self {
         Self {
             projection: None,
-            stage0_prior_weight: 0.25,
+            stage0_prior_weight: 0.30,
             plaid_prune_top_m: None,
         }
     }
@@ -305,6 +308,8 @@ impl MaxSimScorer {
             f32_tokens.copy_from_slice(&query.tokens.data);
         }
 
+        let fp16_tokens: Vec<f32> = f32_tokens.iter().map(|&v| round_trip_fp16(v)).collect();
+
         let mut i8_tokens = vec![0i8; n * dim];
         let mut i8_scales = vec![0.0f32; n];
         for i in 0..n {
@@ -318,6 +323,7 @@ impl MaxSimScorer {
             dim,
             idf_weights: query.idf_weights.clone(),
             f32_tokens,
+            fp16_tokens,
             i8_tokens,
             i8_scales,
         }
@@ -354,7 +360,7 @@ impl MaxSimScorer {
             }
             QuantizedMatrix::Fp16Sim(m) => {
                 for i in 0..prepared.num_tokens {
-                    let q = &prepared.f32_tokens[i * dim..(i + 1) * dim];
+                    let q = &prepared.fp16_tokens[i * dim..(i + 1) * dim];
                     let mut best = f32::NEG_INFINITY;
                     for j in 0..n_doc {
                         let s = m.dot_row_f32(j, q);

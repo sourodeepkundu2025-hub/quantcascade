@@ -50,6 +50,7 @@ fn make_point(
         teacher_recovery_pct: Some(ndcg * 100.0),
         checkpoint_logical_hash: "deadbeef".to_string(),
         bootstrap_vs_b0: None,
+        bootstrap_vs_fp32: None,
     }
 }
 
@@ -356,4 +357,52 @@ fn neural_loader_carves_disjoint_validation_split_and_reads_teacher_latency() {
     assert!((lat - 1000.0).abs() < 1e-6);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn selector_memory_tie_band_holm_bonferroni_and_protocol_config_parity() {
+    use std::path::Path;
+
+    use quantcascade_bench::autoresearch::SweepConfig;
+    use quantcascade_bench::stats::holm_bonferroni_adjust;
+
+    // 1. Memory-aware 5% p95 tie-band: FP32 (0.27ms, 60.7 MiB) vs INT8+SQ (0.28ms, 15.8 MiB) -> INT8+SQ wins!
+    let full = make_point("full", "fp32", "exhaustive_s2", 0.65, 6.50, 7.80, 60.5);
+    let pts = vec![
+        full.clone(),
+        make_point("fp32_s1", "fp32", "stage1_only", 0.70, 0.27, 0.35, 60.71),
+        make_point("int8_s1", "int8_sq", "stage1_only", 0.70, 0.28, 0.36, 15.80),
+        make_point("int4_s1", "int4_g64", "stage1_only", 0.70, 0.69, 1.01, 8.70),
+    ];
+    let sel = select_hardware_aware_cascade(&pts, &full, 0.985, 1.05).expect("tie-band");
+    assert!(sel.meets_constraints);
+    assert_eq!(sel.selected_id, "int8_s1");
+    assert_eq!(sel.selected_precision, "int8_sq");
+
+    // 2. Holm-Bonferroni monotonicity & exact step-down values
+    let adj = holm_bonferroni_adjust(&[0.022, 0.0005, 0.6332, 0.0065]);
+    assert!((adj[1] - 0.0020).abs() < 1e-12); // 0.0005 * 4
+    assert!((adj[3] - 0.0195).abs() < 1e-12); // 0.0065 * 3
+    assert!((adj[0] - 0.0440).abs() < 1e-12); // 0.022 * 2
+    assert!((adj[2] - 0.6332).abs() < 1e-12); // 0.6332 * 1
+
+    // 3. configs/pareto_sweep.json matches SweepConfig::default() 1-to-1 (zero config drift!)
+    let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/pareto_sweep.json");
+    let loaded = SweepConfig::from_protocol_file(&cfg_path).expect("load pareto_sweep.json");
+    let def = SweepConfig::default();
+    assert_eq!(loaded.seed, def.seed);
+    assert_eq!(loaded.bootstrap_resamples, def.bootstrap_resamples);
+    assert_eq!(loaded.val_timed_reps, def.val_timed_reps);
+    assert!((loaded.min_retention - def.min_retention).abs() < 1e-9);
+    assert_eq!(loaded.cascade_profiles.len(), def.cascade_profiles.len());
+    for (a, b) in loaded
+        .cascade_profiles
+        .iter()
+        .zip(def.cascade_profiles.iter())
+    {
+        assert_eq!(a.name, b.name);
+        assert!((a.w_low - b.w_low).abs() < 1e-6);
+        assert!((a.w_high - b.w_high).abs() < 1e-6);
+        assert_eq!(a.use_plaid, b.use_plaid);
+    }
 }
